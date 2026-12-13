@@ -1,0 +1,33 @@
+{
+  "listen": "::",
+  "ipv6_only": false,
+  "method": "2022-blake3-aes-256-gcm",
+  "enable_tcp": true,
+  "enable_udp": true,
+  "prefer_ipv4": true,
+  "ipv4_only": false,
+  "block_private": true,
+  "tcp_fast_open": true,
+  "tcp_timeout": 300,
+  "udp_timeout": 300,
+  "udp_buf_size": 4194304,
+  "pid_file": "/run/ss2022-server.pid",
+  "servers": [
+    {
+      "tag": "la-main",
+      "port": 8388,
+      "password": "REPLACE_WITH_KEY_1_FROM_ss2022-server_keygen"
+    },
+    {
+      "tag": "la-backup",
+      "port": 8443,
+      "password": "REPLACE_WITH_KEY_2_FROM_ss2022-server_keygen"
+    },
+    {
+      "tag": "la-mobile",
+      "port": 9000,
+      "method": "2022-blake3-chacha20-poly1305",
+      "password": "REPLACE_WITH_KEY_3_FROM_ss2022-server_keygen"
+    }
+  ]
+}
