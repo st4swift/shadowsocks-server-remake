@@ -32,7 +32,7 @@
 ```bash
 make package
 # 生成 dist/ss2022-server-1.0.0.tar.gz
-scp ss2022-server-1.0.0.tar.gz root@你的服务器IP:/tmp/
+scp ./dist/ss2022-server-1.0.0.tar.gz root@你的服务器IP:/tmp/
 ```
 
 登录 Debian 13 解压并运行一键安装脚本（自动通过 `ss -tulnp` 检测端口占用、装依赖、安全加固 `-O3` 编译测试、备份旧二进制、创建专用 `ss2022` 系统用户、自动检测 IPv6 与 `api.ipify.org` 公网 NAT IP、生成多端口密钥与 `server.json`、加载 `tcp_bbr` + 16 MiB `sysctl` + 沙箱加固 `systemd`、放行 `ufw`/`nftables` 防火墙端口、校验 ELF 加固与 NTP 同步，并打印所有 `ss://` 导入链接）：
