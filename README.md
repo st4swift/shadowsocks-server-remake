@@ -32,7 +32,7 @@ On your Mac (or Linux), package a clean release tarball:
 ```bash
 make package
 # Creates dist/ss2022-server-1.0.0.tar.gz
-scp ss2022-server-1.0.0.tar.gz root@YOUR_SERVER_IP:/tmp/
+scp ./dist/ss2022-server-1.0.0.tar.gz root@YOUR_SERVER_IP:/tmp/
 ```
 
 On Debian 13, unpack and run the one-click installer (checks port conflicts via `ss -tulnp`, installs dependencies, builds with hardened `-O3`, tests, backs up any previous binary, creates dedicated `ss2022` user, auto-detects IPv6 & public NAT IP via `api.ipify.org`, generates multi-port keys, loads `tcp_bbr` + 16 MiB `sysctl` + hardened `systemd`, opens `ufw`/`nftables` ports, verifies ELF hardening & NTP sync, and prints `ss://` URIs):
