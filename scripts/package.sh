@@ -31,7 +31,7 @@ if [[ "$MODE" == "tarball" ]]; then
     trap 'rm -rf "$STAGE_DIR"' EXIT
 
     mkdir -p "$STAGE_DIR/$PKG_NAME"
-    for item in Makefile include src third_party configs deploy scripts tests README.md README.zh-CN.md; do
+    for item in Makefile include src third_party configs deploy deploy-ss-rust scripts tests README.md README.zh-CN.md; do
         if [[ -e "$item" ]]; then
             cp -R "$item" "$STAGE_DIR/$PKG_NAME/"
         fi

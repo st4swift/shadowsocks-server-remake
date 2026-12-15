@@ -12,5 +12,6 @@ void ss_udp_server_stop(ss_udp_server_t *srv);
 uint64_t ss_udp_server_active_sessions(const ss_udp_server_t *srv);
 uint64_t ss_udp_server_bytes_tx(const ss_udp_server_t *srv);
 uint64_t ss_udp_server_bytes_rx(const ss_udp_server_t *srv);
+uint64_t ss_udp_server_tx_drops(const ss_udp_server_t *srv);
 
 #endif /* SS2022_SRV_UDP_RELAY_H */

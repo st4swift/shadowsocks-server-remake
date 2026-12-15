@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -29,7 +30,7 @@ struct ss_loop {
     int epfd;
     int sigfd;
     sigset_t sigmask;
-    bool running;
+    _Atomic bool running;
     uintptr_t next_timer_id;
 
     ss_sig_entry_t sigs[SS_MAX_SIGNALS];
@@ -73,7 +74,7 @@ void ss_loop_destroy(ss_loop_t *loop) {
 }
 
 void ss_loop_stop(ss_loop_t *loop) {
-    if (loop) loop->running = false;
+    if (loop) atomic_store_explicit(&loop->running, false, memory_order_release);
 }
 
 int ss_io_start(ss_loop_t *loop, ss_io_t *w, int fd, uint32_t events, ss_io_cb cb, void *arg) {
@@ -84,15 +85,19 @@ int ss_io_start(ss_loop_t *loop, ss_io_t *w, int fd, uint32_t events, ss_io_cb c
     w->arg = arg;
     w->events = events;
     w->active = true;
+    w->in_epoll = false;
 
-    struct epoll_event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.events = to_epoll_events(events);
-    ev.data.ptr = w;
-    if (epoll_ctl(loop->epfd, EPOLL_CTL_ADD, fd, &ev) < 0) {
-        w->active = false;
-        w->fd = -1;
-        return -1;
+    if (events != SS_EV_NONE) {
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = to_epoll_events(events);
+        ev.data.ptr = w;
+        if (epoll_ctl(loop->epfd, EPOLL_CTL_ADD, fd, &ev) < 0) {
+            w->active = false;
+            w->fd = -1;
+            return -1;
+        }
+        w->in_epoll = true;
     }
     return 0;
 }
@@ -100,13 +105,33 @@ int ss_io_start(ss_loop_t *loop, ss_io_t *w, int fd, uint32_t events, ss_io_cb c
 int ss_io_mod(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
     if (!loop || !w || !w->active || w->fd < 0) return -1;
     if (w->events == events) return 0;
+
+    if (events == SS_EV_NONE) {
+        /* Remove from epoll when neither READ nor WRITE is requested so kernel-always-on
+         * EPOLLHUP/EPOLLERR cannot trigger a 100% CPU busy spin on paused/half-closed fds. */
+        if (w->in_epoll) {
+            epoll_ctl(loop->epfd, EPOLL_CTL_DEL, w->fd, NULL);
+            w->in_epoll = false;
+        }
+        w->events = SS_EV_NONE;
+        return 0;
+    }
+
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
     ev.events = to_epoll_events(events);
     ev.data.ptr = w;
-    if (epoll_ctl(loop->epfd, EPOLL_CTL_MOD, w->fd, &ev) < 0) {
-        if (errno != ENOENT && errno != EBADF) return -1;
+    int op = w->in_epoll ? EPOLL_CTL_MOD : EPOLL_CTL_ADD;
+    if (epoll_ctl(loop->epfd, op, w->fd, &ev) < 0) {
+        if (op == EPOLL_CTL_MOD && errno == ENOENT) {
+            if (epoll_ctl(loop->epfd, EPOLL_CTL_ADD, w->fd, &ev) < 0) {
+                return -1;
+            }
+        } else if (errno != ENOENT && errno != EBADF) {
+            return -1;
+        }
     }
+    w->in_epoll = true;
     w->events = events;
     return 0;
 }
@@ -117,10 +142,11 @@ void ss_io_stop(ss_loop_t *loop, ss_io_t *w) {
         if (loop->cur_ios[i].w == w) loop->cur_ios[i].w = NULL;
     }
     if (!w->active) return;
-    if (w->fd >= 0) {
+    if (w->fd >= 0 && w->in_epoll) {
         epoll_ctl(loop->epfd, EPOLL_CTL_DEL, w->fd, NULL);
     }
     w->events = SS_EV_NONE;
+    w->in_epoll = false;
     w->active = false;
     w->fd = -1;
 }
@@ -201,10 +227,10 @@ static int compute_epoll_timeout_ms(const ss_loop_t *loop) {
 
 int ss_loop_run(ss_loop_t *loop) {
     if (!loop) return -1;
-    loop->running = true;
+    atomic_store_explicit(&loop->running, true, memory_order_release);
     struct epoll_event events[SS_MAX_EVENTS];
 
-    while (loop->running) {
+    while (atomic_load_explicit(&loop->running, memory_order_acquire)) {
         int timeout_ms = compute_epoll_timeout_ms(loop);
         int nev = epoll_wait(loop->epfd, events, SS_MAX_EVENTS, timeout_ms);
         if (nev < 0) {
@@ -235,7 +261,7 @@ int ss_loop_run(ss_loop_t *loop) {
             struct signalfd_siginfo si;
             while (read(loop->sigfd, &si, sizeof(si)) == (ssize_t)sizeof(si)) {
                 int signo = (int)si.ssi_signo;
-                for (size_t s = 0; s < loop->sig_count && loop->running; s++) {
+                for (size_t s = 0; s < loop->sig_count && atomic_load_explicit(&loop->running, memory_order_acquire); s++) {
                     if (loop->sigs[s].signo == signo && loop->sigs[s].cb) {
                         loop->sigs[s].cb(loop, signo, loop->sigs[s].arg);
                     }
@@ -251,7 +277,7 @@ int ss_loop_run(ss_loop_t *loop) {
                 loop->cur_timers[loop->cur_timer_count++] = t;
             }
         }
-        for (size_t i = 0; i < loop->cur_timer_count && loop->running; i++) {
+        for (size_t i = 0; i < loop->cur_timer_count && atomic_load_explicit(&loop->running, memory_order_acquire); i++) {
             ss_timer_t *t = loop->cur_timers[i];
             loop->cur_timers[i] = NULL;
             if (t && t->active && t->cb) {
@@ -265,7 +291,7 @@ int ss_loop_run(ss_loop_t *loop) {
         }
 
         /* Dispatch IO callbacks */
-        for (size_t j = 0; j < loop->cur_io_count && loop->running; j++) {
+        for (size_t j = 0; j < loop->cur_io_count && atomic_load_explicit(&loop->running, memory_order_acquire); j++) {
             ss_io_t *w = loop->cur_ios[j].w;
             uint32_t ev_mask = loop->cur_ios[j].events;
             loop->cur_ios[j].w = NULL;
@@ -287,7 +313,7 @@ int ss_loop_run(ss_loop_t *loop) {
 
 struct ss_loop {
     int kq;
-    bool running;
+    _Atomic bool running;
     uintptr_t next_timer_id;
     ss_sig_entry_t sigs[SS_MAX_SIGNALS];
     size_t sig_count;
@@ -319,7 +345,7 @@ void ss_loop_destroy(ss_loop_t *loop) {
 }
 
 void ss_loop_stop(ss_loop_t *loop) {
-    if (loop) loop->running = false;
+    if (loop) atomic_store_explicit(&loop->running, false, memory_order_release);
 }
 
 int ss_io_start(ss_loop_t *loop, ss_io_t *w, int fd, uint32_t events, ss_io_cb cb, void *arg) {
@@ -422,10 +448,10 @@ int ss_loop_on_signal(ss_loop_t *loop, int signo, ss_signal_cb cb, void *arg) {
 
 int ss_loop_run(ss_loop_t *loop) {
     if (!loop) return -1;
-    loop->running = true;
+    atomic_store_explicit(&loop->running, true, memory_order_release);
     struct kevent events[SS_MAX_EVENTS];
 
-    while (loop->running) {
+    while (atomic_load_explicit(&loop->running, memory_order_acquire)) {
         struct timespec timeout = { .tv_sec = 0, .tv_nsec = 500000000L };
         int nev = kevent(loop->kq, NULL, 0, events, SS_MAX_EVENTS, &timeout);
         if (nev < 0) {
@@ -467,7 +493,7 @@ int ss_loop_run(ss_loop_t *loop) {
             }
         }
 
-        for (size_t i = 0; i < pending_sig_count && loop->running; i++) {
+        for (size_t i = 0; i < pending_sig_count && atomic_load_explicit(&loop->running, memory_order_acquire); i++) {
             int signo = pending_sigs[i];
             for (size_t s = 0; s < loop->sig_count; s++) {
                 if (loop->sigs[s].signo == signo && loop->sigs[s].cb) {
@@ -475,7 +501,7 @@ int ss_loop_run(ss_loop_t *loop) {
                 }
             }
         }
-        for (size_t i = 0; i < loop->cur_timer_count && loop->running; i++) {
+        for (size_t i = 0; i < loop->cur_timer_count && atomic_load_explicit(&loop->running, memory_order_acquire); i++) {
             ss_timer_t *t = loop->cur_timers[i];
             loop->cur_timers[i] = NULL;
             if (t && t->active && t->cb) {
@@ -483,7 +509,7 @@ int ss_loop_run(ss_loop_t *loop) {
                 t->cb(loop, t);
             }
         }
-        for (size_t j = 0; j < loop->cur_io_count && loop->running; j++) {
+        for (size_t j = 0; j < loop->cur_io_count && atomic_load_explicit(&loop->running, memory_order_acquire); j++) {
             ss_io_t *w = loop->cur_ios[j].w;
             uint32_t ev_mask = loop->cur_ios[j].events;
             loop->cur_ios[j].w = NULL;

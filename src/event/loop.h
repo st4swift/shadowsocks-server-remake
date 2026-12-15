@@ -23,6 +23,7 @@ struct ss_io {
     ss_io_cb cb;
     void *arg;
     bool active;
+    bool in_epoll;
 };
 
 struct ss_timer {

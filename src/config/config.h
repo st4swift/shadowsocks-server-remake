@@ -31,6 +31,7 @@ typedef struct {
     char password[512];
     size_t psk_count;
     uint8_t psks[SS2022_MAX_PSK_CHAIN][32];
+    uint8_t psk_hashes[SS2022_MAX_PSK_CHAIN][16]; /* Precomputed BLAKE3(psks[i])[0..15] */
 
     /* Optional SIP023 multi-user table (server password acts as iPSK) */
     size_t user_count;

@@ -154,6 +154,7 @@ int ss_addr_decode_socks(ss_addr_t *out, const uint8_t *in, size_t in_len) {
     } else if (atyp == SS_ATYP_DOMAIN) {
         uint8_t dlen = in[1];
         if (dlen == 0 || in_len < (size_t)(4 + dlen)) return -1;
+        if (memchr(in + 2, '\0', dlen) != NULL) return -1;
         out->atyp = SS_ATYP_DOMAIN;
         memcpy(out->u.domain, in + 2, dlen);
         out->u.domain[dlen] = '\0';
@@ -167,22 +168,35 @@ bool ss_addr_is_private_or_loopback(const struct sockaddr *sa) {
     if (!sa) return true;
     if (sa->sa_family == AF_INET) {
         uint32_t ip = ntohl(((const struct sockaddr_in *)sa)->sin_addr.s_addr);
-        if ((ip >> 24) == 127) return true;                     /* 127.0.0.0/8 */
-        if ((ip >> 24) == 10) return true;                      /* 10.0.0.0/8 */
-        if ((ip & 0xFFF00000U) == 0xAC100000U) return true;     /* 172.16.0.0/12 */
-        if ((ip & 0xFFFF0000U) == 0xC0A80000U) return true;     /* 192.168.0.0/16 */
-        if ((ip & 0xFFFF0000U) == 0xA9FE0000U) return true;     /* 169.254.0.0/16 */
-        if (ip == 0) return true;
+        if ((ip >> 24) == 0) return true;                       /* 0.0.0.0/8 ("this" network) */
+        if ((ip >> 24) == 127) return true;                     /* 127.0.0.0/8 loopback */
+        if ((ip >> 24) == 10) return true;                      /* 10.0.0.0/8 RFC1918 */
+        if ((ip & 0xFFC00000U) == 0x64400000U) return true;     /* 100.64.0.0/10 CGNAT / RFC6598 */
+        if ((ip & 0xFFF00000U) == 0xAC100000U) return true;     /* 172.16.0.0/12 RFC1918 */
+        if ((ip & 0xFFFFFF00U) == 0xC0000000U) return true;     /* 192.0.0.0/24 IETF protocol */
+        if ((ip & 0xFFFF0000U) == 0xC0A80000U) return true;     /* 192.168.0.0/16 RFC1918 */
+        if ((ip & 0xFFFE0000U) == 0xC6120000U) return true;     /* 198.18.0.0/15 benchmarking */
+        if ((ip & 0xFFFF0000U) == 0xA9FE0000U) return true;     /* 169.254.0.0/16 link-local / IMDS */
+        if ((ip & 0xF0000000U) == 0xE0000000U) return true;     /* 224.0.0.0/4 multicast */
+        if ((ip & 0xF0000000U) == 0xF0000000U) return true;     /* 240.0.0.0/4 reserved & broadcast */
         return false;
     }
     if (sa->sa_family == AF_INET6) {
         const struct in6_addr *a6 = &((const struct sockaddr_in6 *)sa)->sin6_addr;
         if (IN6_IS_ADDR_LOOPBACK(a6) || IN6_IS_ADDR_UNSPECIFIED(a6) ||
-            IN6_IS_ADDR_LINKLOCAL(a6) || IN6_IS_ADDR_SITELOCAL(a6)) {
+            IN6_IS_ADDR_LINKLOCAL(a6) || IN6_IS_ADDR_SITELOCAL(a6) ||
+            IN6_IS_ADDR_MULTICAST(a6)) {
             return true;
         }
         if ((a6->s6_addr[0] & 0xFE) == 0xFC) return true; /* fc00::/7 ULA */
-        if (IN6_IS_ADDR_V4MAPPED(a6)) {
+        /* IPv4-mapped (::ffff:a.b.c.d), IPv4-compatible (::a.b.c.d), or NAT64 (64:ff9b::a.b.c.d) */
+        bool is_nat64 = (a6->s6_addr[0] == 0x00 && a6->s6_addr[1] == 0x64 &&
+                         a6->s6_addr[2] == 0xff && a6->s6_addr[3] == 0x9b &&
+                         a6->s6_addr[4] == 0 && a6->s6_addr[5] == 0 &&
+                         a6->s6_addr[6] == 0 && a6->s6_addr[7] == 0 &&
+                         a6->s6_addr[8] == 0 && a6->s6_addr[9] == 0 &&
+                         a6->s6_addr[10] == 0 && a6->s6_addr[11] == 0);
+        if (IN6_IS_ADDR_V4MAPPED(a6) || IN6_IS_ADDR_V4COMPAT(a6) || is_nat64) {
             struct sockaddr_in sin;
             memset(&sin, 0, sizeof(sin));
             sin.sin_family = AF_INET;

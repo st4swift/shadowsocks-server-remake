@@ -9,6 +9,7 @@
 #include <getopt.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sodium.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,7 +76,9 @@ static int cmd_keygen(const char *method_opt) {
     char b64[64];
     ss_crypto_random_bytes(raw, key_len);
     ss_base64_encode(raw, key_len, b64, sizeof(b64));
+    sodium_memzero(raw, sizeof(raw));
     printf("%s\n", b64);
+    sodium_memzero(b64, sizeof(b64));
     return 0;
 }
 

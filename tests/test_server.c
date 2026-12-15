@@ -1,6 +1,7 @@
 #include "config/config.h"
 #include "crypto/crypto_2022.h"
 #include "event/loop.h"
+#include "server/dns.h"
 #include "server/tcp_relay.h"
 #include "server/udp_relay.h"
 #include "blake3.h"
@@ -8,6 +9,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,7 +28,24 @@ static void test_salt_replay_filter(void) {
     assert(ss_salt_filter_check_and_insert(&f, s1, 32, 1005) == false); /* Replay rejected */
     assert(ss_salt_filter_check_and_insert(&f, s2, 32, 1005) == true);
     assert(ss_salt_filter_check_and_insert(&f, s1, 32, 1070) == true);  /* Expired (>65s), allowed */
-    printf("[PASS] TCP Salt Replay Filter (anti-active-probe)\n");
+
+    /* Regression: an empty/reclaimed slot before a live entry in the probe chain must not allow replay */
+    ss_salt_filter_init(&f);
+    uint8_t s3[32];
+    memset(s3, 0x33, sizeof(s3));
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < 32; i++) { h ^= s3[i]; h *= 1099511628211ULL; }
+    size_t mask = SS2022_SALT_FILTER_BUCKETS - 1;
+    size_t start = (size_t)(h & mask);
+    /* Place a live entry at start+1 while leaving start empty (simulating an expired earlier slot) */
+    f.slots[start].used = false;
+    f.slots[(start + 1) & mask].used = true;
+    f.slots[(start + 1) & mask].seen_sec = 1050;
+    f.slots[(start + 1) & mask].salt_len = 32;
+    memcpy(f.slots[(start + 1) & mask].salt, s3, 32);
+    assert(ss_salt_filter_check_and_insert(&f, s3, 32, 1060) == false);
+
+    printf("[PASS] TCP Salt Replay Filter (anti-active-probe + probe-chain gap regression)\n");
 }
 
 static void test_multi_user_sip023_eih(void) {
@@ -104,16 +123,25 @@ static void test_address_and_ssrf_protection(void) {
     assert(ss_addr_decode_socks(&out, buf, (size_t)n) == n);
     assert(out.atyp == SS_ATYP_DOMAIN && strcmp(out.u.domain, "generativelanguage.googleapis.com") == 0);
 
-    /* SSRF private/loopback detection */
+    /* Malformed SOCKS domain containing embedded NUL must be rejected */
+    uint8_t bad_dom[] = { SS_ATYP_DOMAIN, 7, 'a', '.', 'c', '\0', 'o', 'm', 'x', 0x01, 0xBB };
+    assert(ss_addr_decode_socks(&out, bad_dom, sizeof(bad_dom)) < 0);
+
+    /* SSRF private/loopback detection (including CGNAT, 0/8, multicast, NAT64 private) */
     struct sockaddr_storage ss;
     socklen_t sslen = 0;
-    const char *priv_ips[] = { "127.0.0.1", "10.0.0.1", "172.16.5.1", "192.168.1.1", "169.254.169.254", "::1", "fc00::1", "fe80::1" };
+    const char *priv_ips[] = {
+        "0.1.2.3", "127.0.0.1", "10.0.0.1", "100.64.0.1", "172.16.5.1",
+        "192.0.0.1", "192.168.1.1", "198.18.0.1", "169.254.169.254",
+        "224.0.0.1", "255.255.255.255", "::1", "fc00::1", "fe80::1",
+        "ff02::1", "::ffff:127.0.0.1", "64:ff9b::10.0.0.1"
+    };
     for (size_t i = 0; i < sizeof(priv_ips) / sizeof(priv_ips[0]); i++) {
         assert(ss_addr_set_host_port(&a, priv_ips[i], 80) == 0);
         assert(ss_addr_to_sockaddr(&a, &ss, &sslen) == 0);
         assert(ss_addr_is_private_or_loopback((struct sockaddr *)&ss) == true);
     }
-    const char *pub_ips[] = { "8.8.8.8", "142.250.190.46", "2607:f8b0:4007:80a::200e" };
+    const char *pub_ips[] = { "8.8.8.8", "142.250.190.46", "2607:f8b0:4007:80a::200e", "64:ff9b::8.8.8.8" };
     for (size_t i = 0; i < sizeof(pub_ips) / sizeof(pub_ips[0]); i++) {
         assert(ss_addr_set_host_port(&a, pub_ips[i], 443) == 0);
         assert(ss_addr_to_sockaddr(&a, &ss, &sslen) == 0);
@@ -167,8 +195,8 @@ typedef struct {
     int echo_udp_fd;
     ss_io_t echo_udp_io;
     uint16_t echo_port;
-    volatile bool ready;
-    volatile bool skipped;
+    _Atomic bool ready;
+    _Atomic bool skipped;
     char err_msg[256];
 } e2e_ctx_t;
 
@@ -415,6 +443,15 @@ static void run_e2e_case(const char *listen_ip, uint16_t srv_port, uint16_t echo
     assert(sendto(ufd, upkt, upkt_len, SS_SEND_FLAGS, (struct sockaddr *)&srv_ss, srv_ss_len) == (ssize_t)upkt_len);
     ssize_t un = recvfrom(ufd, rbuf, sizeof(rbuf), 0, NULL, NULL);
     assert(un > 32);
+
+    /* Regression: replaying pkt_id=0 from a different source socket must NOT hijack client_addr */
+    int spoof_fd = socket(srv_ss.ss_family, SOCK_DGRAM, 0);
+    assert(spoof_fd >= 0);
+    struct timeval short_tv = { .tv_sec = 0, .tv_usec = 150000 };
+    setsockopt(spoof_fd, SOL_SOCKET, SO_RCVTIMEO, &short_tv, sizeof(short_tv));
+    assert(sendto(spoof_fd, upkt, upkt_len, SS_SEND_FLAGS, (struct sockaddr *)&srv_ss, srv_ss_len) == (ssize_t)upkt_len);
+    assert(recvfrom(spoof_fd, rbuf, sizeof(rbuf), 0, NULL, NULL) < 0);
+    close(spoof_fd);
     close(ufd);
 
     uint8_t uplain[512];
@@ -495,7 +532,79 @@ static void test_multiport_bundle_config(void) {
     assert(strstr(err, "duplicate") != NULL);
     unlink(dup_path);
 
-    printf("[PASS] Multi-Port servers[] Config Inheritance, Per-Port Cipher & Duplicate Port Detection\n");
+    /* Out-of-range port (e.g. 70000) must be rejected instead of silently truncated */
+    const char *bad_port_path = "/tmp/test_ss2022_badport.json";
+    fp = fopen(bad_port_path, "w");
+    assert(fp != NULL);
+    fprintf(fp, "{\"port\":70000,\"password\":\"%s\"}\n", b1);
+    fclose(fp);
+    assert(ss_srv_bundle_load_file(&bundle, bad_port_path, err, sizeof(err)) != 0);
+    unlink(bad_port_path);
+
+    printf("[PASS] Multi-Port servers[] Config Inheritance, Per-Port Cipher & Port Validation\n");
+}
+
+static int g_nospin_io_calls = 0;
+static void nospin_io_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
+    (void)loop; (void)w; (void)events;
+    g_nospin_io_calls++;
+}
+static void nospin_stop_cb(ss_loop_t *loop, ss_timer_t *t) {
+    (void)t;
+    ss_loop_stop(loop);
+}
+
+static void test_epoll_hup_no_busy_spin(void) {
+    int sp[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+    ss_set_nonblocking(sp[0]);
+    close(sp[1]); /* Immediately put sp[0] into permanent EPOLLHUP state */
+
+    ss_loop_t *loop = ss_loop_create();
+    assert(loop != NULL);
+    g_nospin_io_calls = 0;
+    ss_io_t w;
+    assert(ss_io_start(loop, &w, sp[0], SS_EV_READ, nospin_io_cb, NULL) == 0);
+    /* Pausing watcher with SS_EV_NONE must remove from epoll so EPOLLHUP never spins */
+    assert(ss_io_mod(loop, &w, SS_EV_NONE) == 0);
+
+    ss_timer_t stop_t;
+    assert(ss_timer_start(loop, &stop_t, 80, false, nospin_stop_cb, NULL) == 0);
+    assert(ss_loop_run(loop) == 0);
+    assert(g_nospin_io_calls == 0);
+
+    ss_io_stop(loop, &w);
+    close(sp[0]);
+    ss_loop_destroy(loop);
+    printf("[PASS] Event Loop EPOLLHUP/SS_EV_NONE Zero Busy-Spin Regression\n");
+}
+
+static volatile int g_dns_test_done = 0;
+static volatile size_t g_dns_test_count = 0;
+static void dns_async_test_cb(const struct sockaddr_storage *addrs, const socklen_t *lens, size_t count, void *arg) {
+    (void)addrs; (void)lens;
+    ss_loop_t *loop = (ss_loop_t *)arg;
+    g_dns_test_count = count;
+    g_dns_test_done = 1;
+    ss_loop_stop(loop);
+}
+
+static void test_dns_async_worker_pool(void) {
+    ss_loop_t *loop = ss_loop_create();
+    assert(loop != NULL);
+    g_dns_test_done = 0;
+    g_dns_test_count = 0;
+    /* Exercises DNS worker pool creation + localhost resolution through async pipe */
+    ss_dns_req_t *req = ss_dns_resolve_async(loop, "localhost", 443, true, false, false, dns_async_test_cb, loop);
+    assert(req != NULL);
+    ss_timer_t guard;
+    assert(ss_timer_start(loop, &guard, 3000, false, nospin_stop_cb, NULL) == 0);
+    assert(ss_loop_run(loop) == 0);
+    assert(g_dns_test_done == 1);
+    assert(g_dns_test_count >= 1);
+    ss_timer_stop(loop, &guard);
+    ss_loop_destroy(loop);
+    printf("[PASS] Async DNS Worker Pool Resolution (localhost)\n");
 }
 
 int main(void) {
@@ -507,6 +616,8 @@ int main(void) {
     test_address_and_ssrf_protection();
     test_cipher_roundtrips();
     test_multiport_bundle_config();
+    test_epoll_hup_no_busy_spin();
+    test_dns_async_worker_pool();
     run_e2e_case("::", 28388, 28389, "2022-blake3-aes-256-gcm");
     run_e2e_case("::1", 28390, 28391, "2022-blake3-aes-128-gcm");
     run_e2e_case("127.0.0.1", 28392, 28393, "2022-blake3-chacha20-poly1305");

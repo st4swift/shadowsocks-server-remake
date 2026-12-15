@@ -8,20 +8,20 @@
 
 - **完整支持 SIP022 + SIP023 协议**：
   - 支持 `2022-blake3-aes-256-gcm`、`2022-blake3-aes-128-gcm`、`2022-blake3-chacha20-poly1305`
-  - 支持单用户 PSK 与多用户 **SIP023 扩展身份头（EIH，`iPSK:uPSK`）**（TCP 与 UDP 均支持）
-  - 内置纯 C BLAKE3 密钥派生，结合 OpenSSL (`libcrypto`) 与 libsodium 硬件加速 AEAD
+  - 支持单用户 PSK 与多用户 **SIP023 扩展身份头（EIH，`iPSK:uPSK`）**（TCP 与 UDP 均支持，密钥链哈希预计算）
+  - 内置纯 C BLAKE3 密钥派生，结合 OpenSSL 3 预 fetch `EVP_CIPHER`（`libcrypto`）与 libsodium 硬件加速 AEAD
 - **IPv4 + IPv6 双栈（TCP + UDP）**：
   - 默认监听 `::` 且 `IPV6_V6ONLY=0`，单端口同时接入 IPv4 与 IPv6 客户端
-  - 每会话独立双栈（`AF_INET` + `AF_INET6`）Full-Cone NAT UDP 转发，采用 **O(1) 哈希会话表**（最多 2,048 会话，默认超时 `300s`）、**预展开 `EVP_CIPHER_CTX`**、非阻塞异步 DNS 与 4 MiB 缓冲区，流畅承载 **YouTube 4K / Google QUIC（HTTP/3）**
+  - 每会话独立双栈（`AF_INET` + `AF_INET6`）Full-Cone NAT UDP 转发，采用 **O(1) 哈希会话表**（最多 2,048 会话，默认超时 `300s`）、**Linux `recvmmsg()` / `sendmmsg()` 32 包批量收发**（256 包单 tick 预算）、**预展开 `EVP_CIPHER_CTX`**、可安全取消的非阻塞异步 DNS 与 4 MiB 监听 / 2 MiB 出站缓冲区（内核 8 MiB / 4 MiB），流畅承载 **YouTube 4K / Google QUIC（HTTP/3）**
 - **针对 YouTube / Gemini / Antigravity / Google 专项优化**：
-  - **Linux `SO_REUSEPORT` 多核多线程 Worker**（`-w/--workers`，自动按 CPU 核数 1–8 扩展），配合 `-O3` 编译优化
-  - **IPv4 优先非阻塞异步 DNS 出站**（`prefer_ipv4: true`，256 条目 60s 缓存）并自动回退 IPv6，避免 VPS IPv6 网段触发 Google 人机验证或限速，同时保留完整 IPv6 访问能力
-  - **2 MiB 双向 TCP 背压**、64 KiB AEAD 分块与批量刷写、默认开启 **TCP Fast Open**（`tcp_fast_open: true`）、完整 **TCP 半关闭**（`shutdown(SHUT_WR)`）、`TCP_NODELAY` 及 Linux TCP Keepalive（`15s/10s/3`），保障 **Gemini / Antigravity gRPC 与 HTTP/2 长连接** 稳定不掉线
-  - Linux 原生 `epoll` + `signalfd` 事件循环（macOS 自动切换 `kqueue`）
+  - **Linux `SO_REUSEPORT` 多核多线程 Worker**（`-w/--workers`，自动按 CPU 核数 1–8 扩展），配合 `-O3` 与 **全套 ELF 二进制安全加固**（`PIE`、`NX`、`Full RELRO`、`Stack Canary`、`FORTIFY_SOURCE=3`）
+  - **4 线程常驻 DNS 工作线程池**（每线程 1 MiB 栈）+ **O(1) 2,048 槽哈希缓存**（正向 300s、NXDOMAIN 负缓存 5s），默认 **IPv4 优先**（`prefer_ipv4: true`）并自动回退 IPv6，避免 VPS IPv6 网段触发 Google 人机验证或限速，杜绝按查询频繁建线程
+  - **零空转 `epoll` + `signalfd` 事件循环**（暂停或半关闭 `SS_EV_NONE` 时自动从 `epoll` 摘除，彻底杜绝 `EPOLLHUP`/`EPOLLERR` 100% CPU 空转；`_Atomic bool` 原子安全停机；macOS 自动切换 `kqueue`）
+  - **2 MiB 双向 TCP 背压**、客户端零拷贝直接 `recv` 入 `c_rx`、超 512 KiB 突发缓冲排空后自动缩回 128 KiB、64 KiB AEAD 分块、**TCP Fast Open**（`qlen=256`、`listen=4096`）、完整 **TCP 半关闭**（`shutdown(SHUT_WR)`）、`TCP_NODELAY`、`CLOCK_MONOTONIC_COARSE` 及 Linux TCP Keepalive（`15s/10s/3`），保障 **Gemini / Antigravity gRPC 与 HTTP/2 长连接** 稳定不掉线
 - **抗主动探测与安全加固**：
-  - TCP **Salt 重放过滤器**（16,384 桶哈希表，65s 窗口）拒绝重放握手探测
-  - `±30s` 时间戳校验与 2048 包 UDP 滑动窗口防重放
-  - 默认开启 **SSRF 防护**（`block_private: true`），阻止代理访问本机回环和内网地址
+  - TCP **Salt 重放过滤器**（16,384 桶哈希表，65s 窗口，完整 16 槽探测扫描）拒绝重放握手探测
+  - `±30s` 时间戳校验与 2048 包 UDP 滑动窗口防重放（**先校验重放再迁移客户端地址**，杜绝伪造重放劫持会话）
+  - **全覆盖 SSRF 防护**（默认 `block_private: true`），阻止访问本机回环、RFC1918、`0.0.0.0/8`、`100.64.0.0/10`（CGNAT）、`192.0.0.0/24`、`198.18.0.0/15`、链路本地、组播/保留地址、IPv6 ULA/组播及 IPv4 映射/NAT64（`64:ff9b::/96`）内网目标，同时拒绝含 `\0` 的畸形域名并严格校验 `1..65535` 端口范围
 
 ## Debian 13 (Trixie) 快速上手
 
@@ -35,12 +35,15 @@ make package
 scp dist/ss2022-server-1.0.0.tar.gz root@你的服务器IP:/tmp/
 ```
 
-登录 Debian 13 解压并运行一键安装脚本（自动通过 `ss -tulnp` 检测端口占用、装依赖、`-O3` 编译测试、创建专用 `ss2022` 系统用户、自动检测 IPv6 与 `api.ipify.org` 公网 NAT IP、生成多端口密钥与 `server.json`、加载 `tcp_bbr` + 32 MiB `sysctl` + 沙箱加固 `systemd`、放行 `ufw`/`nftables` 防火墙端口，并打印所有 `ss://` 导入链接）：
+登录 Debian 13 解压并运行一键安装脚本（自动通过 `ss -tulnp` 检测端口占用、装依赖、安全加固 `-O3` 编译测试、备份旧二进制、创建专用 `ss2022` 系统用户、自动检测 IPv6 与 `api.ipify.org` 公网 NAT IP、生成多端口密钥与 `server.json`、加载 `tcp_bbr` + 16 MiB `sysctl` + 沙箱加固 `systemd`、放行 `ufw`/`nftables` 防火墙端口、校验 ELF 加固与 NTP 同步，并打印所有 `ss://` 导入链接）：
 
 ```bash
 tar -xzf /tmp/ss2022-server-1.0.0.tar.gz -C /tmp
 cd /tmp/ss2022-server-1.0.0
 sudo bash scripts/install-debian13.sh --ports 8388,8443,9000
+
+# 已有服务器原地平滑升级（完整保留 /etc/ss2022/server.json 不动）：
+sudo bash scripts/install-debian13.sh --upgrade
 ```
 
 也可以在 Debian 13 上运行 `make deb` 生成原生 `.deb` 安装包（输出 `dist/ss2022-server_<version>_<arch>.deb`）。
@@ -171,9 +174,9 @@ sudo systemctl status ss2022-server
 sudo journalctl -u ss2022-server -f
 ```
 
-### 2. 开启 TCP BBR、低延迟长连接与 32 MiB UDP/TCP 缓冲区
+### 2. 开启 TCP BBR、低延迟长连接与 16 MiB UDP/TCP 缓冲区
 
-`deploy/sysctl-bbr.conf` 已内置 `fq` + `bbr`、**32 MiB** TCP/UDP 缓冲区上限（`rmem_max`/`wmem_max=33554432`、`rmem_default`/`wmem_default=262144`，适配 YouTube 4K / QUIC），以及针对 Gemini/Antigravity gRPC 长连接与多端口高并发的调优（`tcp_slow_start_after_idle=0`、`tcp_notsent_lowat=16384`、`tcp_window_scaling/timestamps/sack/tw_reuse=1`、`tcp_fin_timeout=15`、`somaxconn=8192`、`netdev_max_backlog=16384`、`tcp_max_syn_backlog=8192`、扩大 `ip_local_port_range`）：
+`deploy/sysctl-bbr.conf` 已内置 `fq` + `bbr`、**16 MiB** TCP/UDP 缓冲区上限（`rmem_max`/`wmem_max=16777216`、`rmem_default`/`wmem_default=262144`，专为 2 GiB 内存小鸡平衡避免撞穿 `tcp_mem`；4 GiB+ 内存主机可按需调至 `33554432`），以及针对 Gemini/Antigravity gRPC 长连接与多端口高并发的调优（`tcp_fastopen=3`、`tcp_slow_start_after_idle=0`、`tcp_notsent_lowat=16384`、`tcp_window_scaling/timestamps/sack/tw_reuse=1`、`tcp_fin_timeout=15`、`somaxconn=8192`、`netdev_max_backlog=16384`、`tcp_max_syn_backlog=8192`、扩大 `ip_local_port_range`）：
 
 ```bash
 sudo modprobe tcp_bbr 2>/dev/null || true
@@ -238,7 +241,7 @@ ss2022-server <command> [options]
 
 ```text
 shadowsocks-server-remake/
-├── Makefile                        # 自动识别 Linux (Debian 13) 与 macOS 编译（-O3）
+├── Makefile                        # 自动识别 Linux（-O3 + PIE/Full RELRO/Canary/FORTIFY=3 加固）与 macOS 编译
 ├── include/ss2022_srv.h            # 公共类型、缓冲区、Socket、SSRF 与字节序工具
 ├── third_party/blake3/             # 纯 C BLAKE3 实现
 ├── src/
@@ -254,7 +257,7 @@ shadowsocks-server-remake/
 ├── deploy/
 │   ├── ss2022-server.service       # 安全加固的 systemd 服务单元（专用 ss2022 用户，支持单/多端口）
 │   ├── ss2022-server@.service      # 可选的 systemd 多实例模板单元
-│   └── sysctl-bbr.conf             # BBR + 32 MiB 缓冲 + 低延迟长连接 sysctl 配置
+│   └── sysctl-bbr.conf             # BBR + 16 MiB 缓冲（2 GiB VPS 平衡版）+ 低延迟长连接 sysctl 配置
 ├── deploy-ss-rust/
 │   ├── deploy-ss-rust.sh           # Debian 13 shadowsocks-rust 一键部署参考脚本
 │   └── README.rust.md              # Shadowsocks-Rust 部署指南

@@ -11,6 +11,8 @@
 #include <unistd.h>
 
 #define SS_TCP_HIGH_WATERMARK (2 * 1024 * 1024)
+#define SS_TCP_READ_BUDGET    (512 * 1024)
+#define SS_TCP_INIT_BUF_CAP   16384
 #define SS_TCP_CONNECT_TIMEOUT_MS 8000
 
 typedef enum {
@@ -73,6 +75,7 @@ struct ss_tcp_server {
     ss_io_t listen_io;
     ss_timer_t maint_timer;
     ss_salt_filter_t salt_filter;
+    uint8_t scratch_buf[65536];
 
     srv_tcp_sess_t *sessions;
     uint64_t active_conns;
@@ -83,6 +86,16 @@ struct ss_tcp_server {
 
 static void srv_sess_update_watchers(srv_tcp_sess_t *s) {
     if (!s || s->closing) return;
+    if (s->cfd >= 0 && s->c_eof && s->c_shut_wr) {
+        ss_io_stop(s->srv->loop, &s->cio);
+        close(s->cfd);
+        s->cfd = -1;
+    }
+    if (s->ufd >= 0 && s->u_eof && s->u_shut_wr) {
+        ss_io_stop(s->srv->loop, &s->uio);
+        close(s->ufd);
+        s->ufd = -1;
+    }
     if (s->cfd >= 0) {
         s->c_read_paused = (ss_buf_readable(&s->u_tx) >= SS_TCP_HIGH_WATERMARK);
         uint32_t cev = 0;
@@ -131,6 +144,8 @@ static void srv_sess_close(srv_tcp_sess_t *s) {
     ss_aead_ctx_free(&s->rx_aead);
     ss_aead_ctx_free(&s->tx_aead);
     sodium_memzero(s->upsk, sizeof(s->upsk));
+    sodium_memzero(s->req_salt, sizeof(s->req_salt));
+    sodium_memzero(s->resp_salt, sizeof(s->resp_salt));
     ss_buf_free(&s->c_rx);
     ss_buf_free(&s->c_tx);
     ss_buf_free(&s->u_tx);
@@ -260,10 +275,22 @@ static void srv_upstream_io_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
     }
 
     if (events & (SS_EV_READ | SS_EV_EOF | SS_EV_ERROR)) {
-        static _Thread_local uint8_t buf[SS2022_MAX_CHUNK_LEN];
-        while (!s->u_eof && ss_buf_readable(&s->c_tx) < SS_TCP_HIGH_WATERMARK) {
-            ssize_t n = recv(s->ufd, buf, sizeof(buf), 0);
+        if ((events & SS_EV_ERROR) && (s->u_eof || ss_buf_readable(&s->c_tx) >= SS_TCP_HIGH_WATERMARK)) {
+            if (ss_buf_readable(&s->c_tx) == 0) {
+                srv_sess_close(s);
+                return;
+            }
+            s->u_eof = true;
+            s->u_shut_wr = true;
+        }
+        uint8_t *buf = s->srv->scratch_buf;
+        size_t read_bytes = 0;
+        while (!s->u_eof &&
+               ss_buf_readable(&s->c_tx) < SS_TCP_HIGH_WATERMARK &&
+               read_bytes < SS_TCP_READ_BUDGET) {
+            ssize_t n = recv(s->ufd, buf, SS2022_MAX_CHUNK_LEN, 0);
             if (n > 0) {
+                read_bytes += (size_t)n;
                 s->last_active_ms = ss_now_ms();
                 if (srv_pack_response_data(s, buf, (size_t)n) != 0) {
                     srv_sess_close(s);
@@ -290,7 +317,7 @@ static void srv_upstream_io_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
             srv_sess_close(s);
             return;
         }
-        if (s->u_eof && ss_buf_readable(&s->c_tx) == 0 && !s->c_shut_wr) {
+        if (s->u_eof && ss_buf_readable(&s->c_tx) == 0 && !s->c_shut_wr && s->cfd >= 0) {
             shutdown(s->cfd, SHUT_WR);
             s->c_shut_wr = true;
         }
@@ -435,41 +462,37 @@ static int srv_process_client_rx(srv_tcp_sess_t *s) {
             }
 
             s->var_hdr_len = ss_read_u16be(fixed + 9);
+            if (s->var_hdr_len < 7) { /* Min: 5B 1-char domain SOCKS addr + 2B pad_len */
+                return -1;
+            }
             ss_buf_consume(&s->c_rx, needed);
             s->rx_state = SRV_RX_WAIT_VAR_HDR;
         } else if (s->rx_state == SRV_RX_WAIT_VAR_HDR) {
             size_t needed = (size_t)s->var_hdr_len + SS2022_AEAD_TAG_LEN;
             if (ss_buf_readable(&s->c_rx) < needed) return 0;
 
-            uint8_t *vplain = (uint8_t *)malloc((size_t)s->var_hdr_len + 1);
-            if (!vplain) return -1;
+            uint8_t *vplain = s->srv->scratch_buf;
             if (ss_aead_decrypt_next(&s->rx_aead, ss_buf_read_ptr(&s->c_rx), needed, vplain) != 0) {
-                free(vplain);
                 return -1;
             }
             ss_buf_consume(&s->c_rx, needed);
 
             int alen = ss_addr_decode_socks(&s->target, vplain, s->var_hdr_len);
             if (alen <= 0 || (size_t)alen + 2 > s->var_hdr_len) {
-                free(vplain);
                 return -1;
             }
             uint16_t pad_len = ss_read_u16be(vplain + alen);
             if (pad_len > SS2022_MAX_PADDING || (size_t)alen + 2 + pad_len > s->var_hdr_len) {
-                free(vplain);
                 return -1;
             }
             size_t init_off = (size_t)alen + 2 + (size_t)pad_len;
             size_t init_len = (size_t)s->var_hdr_len - init_off;
             if (pad_len == 0 && init_len == 0) {
-                free(vplain);
                 return -1;
             }
             if (init_len > 0 && ss_buf_append(&s->u_tx, vplain + init_off, init_len) != 0) {
-                free(vplain);
                 return -1;
             }
-            free(vplain);
 
             if (srv_start_connect_target(s) != 0) {
                 return -1;
@@ -521,13 +544,25 @@ static void srv_client_io_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
     }
 
     if (events & (SS_EV_READ | SS_EV_EOF | SS_EV_ERROR)) {
-        static _Thread_local uint8_t buf[SS2022_MAX_CHUNK_LEN];
-        while (!s->c_eof && ss_buf_readable(&s->u_tx) < SS_TCP_HIGH_WATERMARK) {
-            ssize_t n = recv(s->cfd, buf, sizeof(buf), 0);
+        if ((events & SS_EV_ERROR) && (s->c_eof || ss_buf_readable(&s->u_tx) >= SS_TCP_HIGH_WATERMARK)) {
+            srv_sess_close(s);
+            return;
+        }
+        size_t read_bytes = 0;
+        while (!s->c_eof &&
+               ss_buf_readable(&s->u_tx) < SS_TCP_HIGH_WATERMARK &&
+               read_bytes < SS_TCP_READ_BUDGET) {
+            if (ss_buf_ensure(&s->c_rx, SS2022_MAX_CHUNK_LEN) != 0) {
+                srv_sess_close(s);
+                return;
+            }
+            ssize_t n = recv(s->cfd, s->c_rx.data + s->c_rx.len, SS2022_MAX_CHUNK_LEN, 0);
             if (n > 0) {
+                read_bytes += (size_t)n;
+                s->c_rx.len += (size_t)n;
                 s->last_active_ms = ss_now_ms();
                 s->srv->bytes_rx += (uint64_t)n;
-                if (ss_buf_append(&s->c_rx, buf, (size_t)n) != 0 || srv_process_client_rx(s) != 0) {
+                if (srv_process_client_rx(s) != 0) {
                     srv_sess_close(s);
                     return;
                 }
@@ -586,9 +621,16 @@ static void srv_tcp_accept_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
         s->cfd = cfd;
         s->ufd = -1;
         s->last_active_ms = ss_now_ms();
-        ss_buf_init(&s->c_rx, 65536);
-        ss_buf_init(&s->c_tx, 65536);
-        ss_buf_init(&s->u_tx, 65536);
+        if (ss_buf_init(&s->c_rx, SS_TCP_INIT_BUF_CAP) != 0 ||
+            ss_buf_init(&s->c_tx, SS_TCP_INIT_BUF_CAP) != 0 ||
+            ss_buf_init(&s->u_tx, SS_TCP_INIT_BUF_CAP) != 0) {
+            ss_buf_free(&s->c_rx);
+            ss_buf_free(&s->c_tx);
+            ss_buf_free(&s->u_tx);
+            free(s);
+            close(cfd);
+            continue;
+        }
 
         s->next = srv->sessions;
         if (srv->sessions) srv->sessions->prev = s;
@@ -645,14 +687,14 @@ ss_tcp_server_t *ss_tcp_server_start(ss_loop_t *loop, const ss_srv_config_t *cfg
     }
 #ifdef TCP_FASTOPEN
     if (cfg->tcp_fast_open) {
-        int qlen = 64;
+        int qlen = 256;
         setsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN, &qlen, sizeof(qlen));
     }
 #endif
     ss_set_cloexec(fd);
     ss_set_nonblocking(fd);
 
-    if (bind(fd, (struct sockaddr *)&lss, llen) < 0 || listen(fd, 512) < 0) {
+    if (bind(fd, (struct sockaddr *)&lss, llen) < 0 || listen(fd, 4096) < 0) {
         if (err) snprintf(err, err_len, "TCP bind/listen on %s:%u failed: %s", cfg->listen, cfg->port, strerror(errno));
         close(fd);
         return NULL;

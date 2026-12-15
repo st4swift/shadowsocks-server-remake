@@ -1,5 +1,6 @@
 #include "server/dns.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -10,11 +11,17 @@
 #include <strings.h>
 #include <unistd.h>
 
-#define SS_DNS_CACHE_SIZE   1024
-#define SS_DNS_CACHE_TTL_MS 300000ULL
+#define SS_DNS_CACHE_SIZE        2048 /* Must be power of two */
+#define SS_DNS_CACHE_PROBE       8
+#define SS_DNS_CACHE_TTL_MS      300000ULL
+#define SS_DNS_NEG_CACHE_TTL_MS  5000ULL
+
+#define SS_DNS_POOL_WORKERS      4
+#define SS_DNS_QUEUE_CAP         256
 
 typedef struct {
     bool valid;
+    bool negative;
     char host[SS2022_MAX_DOMAIN_LEN + 1];
     bool prefer_ipv4;
     bool ipv4_only;
@@ -26,7 +33,18 @@ typedef struct {
 
 static pthread_mutex_t g_dns_mu = PTHREAD_MUTEX_INITIALIZER;
 static dns_cache_entry_t g_dns_cache[SS_DNS_CACHE_SIZE];
-static size_t g_dns_cursor = 0;
+
+static size_t dns_hash_key(const char *host, bool prefer_ipv4, bool ipv4_only) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char *p = (const unsigned char *)host; *p; p++) {
+        unsigned char c = (unsigned char)tolower(*p);
+        h ^= (uint64_t)c;
+        h *= 1099511628211ULL;
+    }
+    h ^= (uint64_t)((prefer_ipv4 ? 1U : 0U) | (ipv4_only ? 2U : 0U));
+    h *= 1099511628211ULL;
+    return (size_t)(h & (SS_DNS_CACHE_SIZE - 1));
+}
 
 static void set_ss_port(struct sockaddr_storage *ss, uint16_t port) {
     if (ss->ss_family == AF_INET) {
@@ -36,17 +54,28 @@ static void set_ss_port(struct sockaddr_storage *ss, uint16_t port) {
     }
 }
 
+/* Returns >0 (candidates), 0 (miss), -1 (cached negative / all blocked) */
 static int cache_lookup(const char *host, uint16_t port, bool prefer_ipv4, bool ipv4_only,
                         bool block_private,
                         struct sockaddr_storage *out_addrs, socklen_t *out_lens, size_t max_out) {
     uint64_t now = ss_now_ms();
-    int found = 0;
+    size_t start = dns_hash_key(host, prefer_ipv4, ipv4_only);
+    int result = 0;
+
     pthread_mutex_lock(&g_dns_mu);
-    for (size_t i = 0; i < SS_DNS_CACHE_SIZE; i++) {
-        dns_cache_entry_t *e = &g_dns_cache[i];
-        if (e->valid && e->expires_ms > now &&
-            e->prefer_ipv4 == prefer_ipv4 && e->ipv4_only == ipv4_only &&
+    for (size_t probe = 0; probe < SS_DNS_CACHE_PROBE; probe++) {
+        dns_cache_entry_t *e = &g_dns_cache[(start + probe) & (SS_DNS_CACHE_SIZE - 1)];
+        if (!e->valid) continue;
+        if (e->expires_ms <= now) {
+            e->valid = false;
+            continue;
+        }
+        if (e->prefer_ipv4 == prefer_ipv4 && e->ipv4_only == ipv4_only &&
             strcasecmp(e->host, host) == 0) {
+            if (e->negative) {
+                result = -1;
+                break;
+            }
             size_t n = 0;
             for (size_t j = 0; j < e->count && n < max_out; j++) {
                 if (block_private && ss_addr_is_private_or_loopback((const struct sockaddr *)&e->addrs[j])) {
@@ -57,41 +86,62 @@ static int cache_lookup(const char *host, uint16_t port, bool prefer_ipv4, bool 
                 set_ss_port(&out_addrs[n], port);
                 n++;
             }
-            found = (int)n;
+            result = (n > 0) ? (int)n : -1;
             break;
         }
     }
     pthread_mutex_unlock(&g_dns_mu);
-    return found;
+    return result;
 }
 
-static void cache_store(const char *host, bool prefer_ipv4, bool ipv4_only,
-                        const struct sockaddr_storage *addrs, const socklen_t *lens, size_t count) {
-    if (!host || !host[0] || count == 0) return;
+static void cache_store_internal(const char *host, bool prefer_ipv4, bool ipv4_only,
+                                 bool negative,
+                                 const struct sockaddr_storage *addrs, const socklen_t *lens, size_t count) {
+    if (!host || !host[0]) return;
+    if (!negative && count == 0) return;
     if (count > SS_DNS_MAX_CANDIDATES) count = SS_DNS_MAX_CANDIDATES;
-    uint64_t exp = ss_now_ms() + SS_DNS_CACHE_TTL_MS;
+
+    uint64_t now = ss_now_ms();
+    uint64_t exp = now + (negative ? SS_DNS_NEG_CACHE_TTL_MS : SS_DNS_CACHE_TTL_MS);
+    size_t start = dns_hash_key(host, prefer_ipv4, ipv4_only);
+
     pthread_mutex_lock(&g_dns_mu);
     dns_cache_entry_t *slot = NULL;
-    for (size_t i = 0; i < SS_DNS_CACHE_SIZE; i++) {
-        if (g_dns_cache[i].valid &&
-            g_dns_cache[i].prefer_ipv4 == prefer_ipv4 &&
-            g_dns_cache[i].ipv4_only == ipv4_only &&
-            strcasecmp(g_dns_cache[i].host, host) == 0) {
-            slot = &g_dns_cache[i];
+    dns_cache_entry_t *free_slot = NULL;
+    dns_cache_entry_t *oldest = NULL;
+    uint64_t oldest_exp = UINT64_MAX;
+
+    for (size_t probe = 0; probe < SS_DNS_CACHE_PROBE; probe++) {
+        dns_cache_entry_t *e = &g_dns_cache[(start + probe) & (SS_DNS_CACHE_SIZE - 1)];
+        if (e->valid && e->expires_ms <= now) {
+            e->valid = false;
+        }
+        if (!e->valid) {
+            if (!free_slot) free_slot = e;
+            continue;
+        }
+        if (e->prefer_ipv4 == prefer_ipv4 && e->ipv4_only == ipv4_only &&
+            strcasecmp(e->host, host) == 0) {
+            slot = e;
             break;
+        }
+        if (e->expires_ms < oldest_exp) {
+            oldest_exp = e->expires_ms;
+            oldest = e;
         }
     }
     if (!slot) {
-        slot = &g_dns_cache[g_dns_cursor % SS_DNS_CACHE_SIZE];
-        g_dns_cursor = (g_dns_cursor + 1) % SS_DNS_CACHE_SIZE;
+        slot = free_slot ? free_slot : (oldest ? oldest : &g_dns_cache[start]);
     }
+
     slot->valid = true;
+    slot->negative = negative;
     snprintf(slot->host, sizeof(slot->host), "%s", host);
     slot->prefer_ipv4 = prefer_ipv4;
     slot->ipv4_only = ipv4_only;
     slot->expires_ms = exp;
-    slot->count = count;
-    for (size_t i = 0; i < count; i++) {
+    slot->count = negative ? 0 : count;
+    for (size_t i = 0; !negative && i < count; i++) {
         slot->addrs[i] = addrs[i];
         slot->lens[i] = lens[i];
         set_ss_port(&slot->addrs[i], 0);
@@ -129,7 +179,11 @@ int ss_dns_resolve_sync(const char *host, uint16_t port, bool prefer_ipv4, bool 
     hints.ai_family = ipv4_only ? AF_INET : AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
 
-    if (getaddrinfo(host, pstr, &hints, &res) != 0 || !res) {
+    int gai_rc = getaddrinfo(host, pstr, &hints, &res);
+    if (gai_rc != 0 || !res) {
+        if (gai_rc == EAI_NONAME || gai_rc == EAI_NODATA) {
+            cache_store_internal(host, prefer_ipv4, ipv4_only, true, NULL, NULL, 0);
+        }
         return -1;
     }
 
@@ -182,7 +236,7 @@ int ss_dns_resolve_sync(const char *host, uint16_t port, bool prefer_ipv4, bool 
     }
 
     if (count > 0) {
-        cache_store(host, prefer_ipv4, ipv4_only, out_addrs, out_lens, count);
+        cache_store_internal(host, prefer_ipv4, ipv4_only, false, out_addrs, out_lens, count);
         return (int)count;
     }
     return -1;
@@ -213,6 +267,16 @@ struct ss_dns_req {
     void *arg;
 };
 
+/* Bounded persistent DNS worker thread pool (eliminates per-query pthread_create storms) */
+static pthread_mutex_t g_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_pool_cv = PTHREAD_COND_INITIALIZER;
+static pthread_once_t  g_pool_once = PTHREAD_ONCE_INIT;
+static dns_job_t      *g_pool_q[SS_DNS_QUEUE_CAP];
+static size_t          g_pool_head = 0;
+static size_t          g_pool_tail = 0;
+static size_t          g_pool_len = 0;
+static bool            g_pool_ready = false;
+
 static void dns_job_unref(dns_job_t *job) {
     if (!job) return;
     pthread_mutex_lock(&job->mu);
@@ -224,11 +288,18 @@ static void dns_job_unref(dns_job_t *job) {
     }
 }
 
-static void *dns_worker_thread(void *arg) {
-    dns_job_t *job = (dns_job_t *)arg;
-    int n = ss_dns_resolve_sync(job->host, job->port,
+static void dns_execute_job(dns_job_t *job) {
+    pthread_mutex_lock(&job->mu);
+    bool pre_cancelled = job->cancelled;
+    pthread_mutex_unlock(&job->mu);
+
+    int n = -1;
+    if (!pre_cancelled) {
+        n = ss_dns_resolve_sync(job->host, job->port,
                                 job->prefer_ipv4, job->ipv4_only, job->block_private,
                                 job->addrs, job->lens, SS_DNS_MAX_CANDIDATES);
+    }
+
     pthread_mutex_lock(&job->mu);
     job->ncand = n;
     int wfd = job->notify_wr;
@@ -245,7 +316,67 @@ static void *dns_worker_thread(void *arg) {
         close(wfd);
     }
     dns_job_unref(job);
+}
+
+static void *dns_pool_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_pool_mu);
+        while (g_pool_len == 0) {
+            pthread_cond_wait(&g_pool_cv, &g_pool_mu);
+        }
+        dns_job_t *job = g_pool_q[g_pool_head];
+        g_pool_q[g_pool_head] = NULL;
+        g_pool_head = (g_pool_head + 1) % SS_DNS_QUEUE_CAP;
+        g_pool_len--;
+        pthread_mutex_unlock(&g_pool_mu);
+
+        if (job) {
+            dns_execute_job(job);
+        }
+    }
     return NULL;
+}
+
+static void dns_pool_init_once(void) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    /* 1 MiB stack per worker (ample for glibc NSS/getaddrinfo while far leaner than 8 MiB default) */
+    (void)pthread_attr_setstacksize(&attr, 1024 * 1024);
+
+    int spawned = 0;
+    for (int i = 0; i < SS_DNS_POOL_WORKERS; i++) {
+        pthread_t tid;
+        int rc = pthread_create(&tid, &attr, dns_pool_worker, NULL);
+        if (rc == 0) {
+            spawned++;
+        } else {
+            LOG_ERROR("DNS worker thread[%d] pthread_create failed: %s", i, strerror(rc));
+        }
+    }
+    pthread_attr_destroy(&attr);
+    g_pool_ready = (spawned > 0);
+    if (!g_pool_ready) {
+        LOG_ERROR("Fatal: DNS worker pool failed to spawn any threads");
+    }
+}
+
+static bool dns_pool_enqueue(dns_job_t *job) {
+    pthread_once(&g_pool_once, dns_pool_init_once);
+    if (!g_pool_ready) return false;
+
+    pthread_mutex_lock(&g_pool_mu);
+    if (g_pool_len >= SS_DNS_QUEUE_CAP) {
+        pthread_mutex_unlock(&g_pool_mu);
+        return false;
+    }
+    g_pool_q[g_pool_tail] = job;
+    g_pool_tail = (g_pool_tail + 1) % SS_DNS_QUEUE_CAP;
+    g_pool_len++;
+    pthread_cond_signal(&g_pool_cv);
+    pthread_mutex_unlock(&g_pool_mu);
+    return true;
 }
 
 static void dns_req_finish(ss_dns_req_t *req, bool timed_out) {
@@ -328,13 +459,7 @@ ss_dns_req_t *ss_dns_resolve_async(ss_loop_t *loop, const char *host, uint16_t p
     job->block_private = block_private;
     job->ncand = -1;
 
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_t tid;
-    int rc = pthread_create(&tid, &attr, dns_worker_thread, job);
-    pthread_attr_destroy(&attr);
-    if (rc != 0) {
+    if (!dns_pool_enqueue(job)) {
         close(pfd[0]);
         close(pfd[1]);
         pthread_mutex_destroy(&job->mu);

@@ -92,6 +92,15 @@ void ss_buf_consume(ss_buf_t *b, size_t n) {
     if (n >= rem) {
         b->off = 0;
         b->len = 0;
+        /* Reclaim truly oversized backpressure buffers (>512 KiB) once drained,
+         * without thrashing realloc around normal 128-256 KiB steady-state flushes. */
+        if (b->cap > 524288) {
+            uint8_t *shrunk = (uint8_t *)realloc(b->data, 131072);
+            if (shrunk) {
+                b->data = shrunk;
+                b->cap = 131072;
+            }
+        }
     } else {
         b->off += n;
         if (b->off > 16384 && b->off >= (b->len / 2)) {
@@ -152,12 +161,20 @@ void ss_tune_udp_buffers(int fd, int bytes) {
 
 uint64_t ss_now_ms(void) {
     struct timespec ts;
+#ifdef CLOCK_MONOTONIC_COARSE
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+#else
     clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
 }
 
 uint64_t ss_epoch_sec(void) {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (uint64_t)tv.tv_sec;
+    struct timespec ts;
+#ifdef CLOCK_REALTIME_COARSE
+    clock_gettime(CLOCK_REALTIME_COARSE, &ts);
+#else
+    clock_gettime(CLOCK_REALTIME, &ts);
+#endif
+    return (uint64_t)ts.tv_sec;
 }

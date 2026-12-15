@@ -10,6 +10,9 @@
 #include <unistd.h>
 
 #define SS_UDP_MAX_SESSIONS 2048
+#define SS_UDP_BATCH_SIZE   32
+#define SS_UDP_TICK_BUDGET  256
+#define SS_UDP_MAX_PKT      65536
 
 typedef struct {
     ss_udp_server_t *srv;
@@ -39,13 +42,39 @@ typedef struct {
     uint64_t last_active_ms;
 } udp_sess_t;
 
-typedef struct {
+typedef struct udp_pending_dns {
     ss_udp_server_t *srv;
+    ss_dns_req_t *dns_req;
+    struct udp_pending_dns *prev;
+    struct udp_pending_dns *next;
     size_t sess_idx;
     uint32_t sess_gen;
     uint8_t *payload;
     size_t payload_len;
 } udp_pending_dns_t;
+
+#ifdef __linux__
+typedef struct {
+    uint8_t rx_bufs[SS_UDP_BATCH_SIZE][SS_UDP_MAX_PKT];
+    struct sockaddr_storage rx_addrs[SS_UDP_BATCH_SIZE];
+    struct iovec rx_iovs[SS_UDP_BATCH_SIZE];
+    struct mmsghdr rx_msgs[SS_UDP_BATCH_SIZE];
+
+    uint8_t body[SS_UDP_MAX_PKT];
+    uint8_t plain[SS_UDP_MAX_PKT];
+    uint8_t tx_bufs[SS_UDP_BATCH_SIZE][SS_UDP_MAX_PKT];
+    struct iovec tx_iovs[SS_UDP_BATCH_SIZE];
+    struct mmsghdr tx_msgs[SS_UDP_BATCH_SIZE];
+} udp_io_batch_t;
+#else
+typedef struct {
+    uint8_t ubuf[SS_UDP_MAX_PKT];
+    uint8_t body[SS_UDP_MAX_PKT];
+    uint8_t wire[SS_UDP_MAX_PKT];
+    uint8_t pkt[SS_UDP_MAX_PKT];
+    uint8_t plain[SS_UDP_MAX_PKT];
+} udp_io_batch_t;
+#endif
 
 struct ss_udp_server {
     ss_loop_t *loop;
@@ -57,10 +86,17 @@ struct ss_udp_server {
     /* Pre-expanded iPSK AES-ECB decryptor for incoming separate headers */
     EVP_CIPHER_CTX *ipsk_ecb_dec;
 
+    /* Heap-allocated scratch/batch IO buffers (keeps ELF .tbss tiny for helper threads) */
+    udp_io_batch_t *io_batch;
+
+    /* Tracked in-flight async DNS lookups so stop() cancels them cleanly without UAF */
+    udp_pending_dns_t *pending_dns;
+
     udp_sess_t sessions[SS_UDP_MAX_SESSIONS];
     uint64_t active_sessions;
     uint64_t bytes_tx;
     uint64_t bytes_rx;
+    uint64_t tx_drops;
 };
 
 static inline size_t sid_hash_idx(uint64_t sid) {
@@ -97,90 +133,171 @@ static void udp_sess_close(udp_sess_t *s) {
     s->fd6 = -1;
 }
 
+static size_t udp_encode_upstream_packet(udp_sess_t *s,
+                                         const struct sockaddr *from,
+                                         const uint8_t *ubuf,
+                                         size_t ulen,
+                                         uint64_t now_sec,
+                                         uint8_t *body,
+                                         uint8_t *wire,
+                                         size_t wire_cap) {
+    const ss_srv_config_t *cfg = s->srv->cfg;
+    ss_addr_t src;
+    if (ss_addr_from_sockaddr(&src, from) != 0) return 0;
+
+    uint8_t addr_enc[270];
+    int alen = ss_addr_encode_socks(&src, addr_enc, sizeof(addr_enc));
+    if (alen <= 0) return 0;
+
+    uint16_t pad_len = (src.port == 53 && ulen < 900) ? ss_crypto_random_range(1, 32) : 0;
+    uint64_t spkt_id = s->server_pkt_id++;
+    size_t rb = 0;
+
+    if (cfg->cipher == SS_CIPHER_2022_BLAKE3_CHACHA20_POLY1305) {
+        if (24 + 16 + 16 + 1 + 8 + 8 + 2 + pad_len + (size_t)alen + ulen > wire_cap) return 0;
+        ss_write_u64be(body + rb, s->server_sid);  rb += 8;
+        ss_write_u64be(body + rb, spkt_id);        rb += 8;
+        body[rb++] = 0x01; /* HeaderTypeServerPacket */
+        ss_write_u64be(body + rb, now_sec);        rb += 8;
+        ss_write_u64be(body + rb, s->client_sid);  rb += 8;
+        ss_write_u16be(body + rb, pad_len);        rb += 2;
+        if (pad_len > 0) {
+            ss_crypto_random_bytes(body + rb, pad_len);
+            rb += pad_len;
+        }
+        memcpy(body + rb, addr_enc, (size_t)alen); rb += (size_t)alen;
+        memcpy(body + rb, ubuf, ulen);             rb += ulen;
+
+        ss_crypto_random_bytes(wire, SS2022_XCHACHA_NONCE_LEN);
+        if (ss_aead_oneshot_encrypt(cfg->cipher, s->upsk, 32,
+                                    wire, SS2022_XCHACHA_NONCE_LEN,
+                                    body, rb, wire + SS2022_XCHACHA_NONCE_LEN) != 0) {
+            return 0;
+        }
+        return SS2022_XCHACHA_NONCE_LEN + rb + SS2022_AEAD_TAG_LEN;
+    }
+
+    if (16 + 16 + 1 + 8 + 8 + 2 + pad_len + (size_t)alen + ulen > wire_cap) return 0;
+    uint8_t sep_plain[16];
+    ss_write_u64be(sep_plain, s->server_sid);
+    ss_write_u64be(sep_plain + 8, spkt_id);
+    if (ss2022_aes_ecb_block_ctx(s->upsk_ecb_enc, true, sep_plain, wire) != 0) return 0;
+
+    body[rb++] = 0x01;
+    ss_write_u64be(body + rb, now_sec);        rb += 8;
+    ss_write_u64be(body + rb, s->client_sid);  rb += 8;
+    ss_write_u16be(body + rb, pad_len);        rb += 2;
+    if (pad_len > 0) {
+        ss_crypto_random_bytes(body + rb, pad_len);
+        rb += pad_len;
+    }
+    memcpy(body + rb, addr_enc, (size_t)alen); rb += (size_t)alen;
+    memcpy(body + rb, ubuf, ulen);             rb += ulen;
+
+    if (ss_aead_encrypt_with_nonce(&s->server_aead, sep_plain + 4, body, rb, wire + 16) != 0) {
+        return 0;
+    }
+    return 16 + rb + SS2022_AEAD_TAG_LEN;
+}
+
 static void udp_upstream_io_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
     (void)loop;
     if (!(events & SS_EV_READ)) return;
     udp_sess_t *s = (udp_sess_t *)w->arg;
     if (!s || !s->in_use) return;
-    const ss_srv_config_t *cfg = s->srv->cfg;
 
-    static _Thread_local uint8_t ubuf[65536];
-    static _Thread_local uint8_t body[65536];
-    static _Thread_local uint8_t wire[65536];
-
+    udp_io_batch_t *io = s->srv->io_batch;
     uint64_t now_ms = ss_now_ms();
     uint64_t now_sec = ss_epoch_sec();
 
-    while (1) {
+#ifdef __linux__
+    size_t processed = 0;
+    while (processed < SS_UDP_TICK_BUDGET) {
+        size_t want = SS_UDP_TICK_BUDGET - processed;
+        if (want > SS_UDP_BATCH_SIZE) want = SS_UDP_BATCH_SIZE;
+
+        for (size_t i = 0; i < want; i++) {
+            io->rx_iovs[i].iov_base = io->rx_bufs[i];
+            io->rx_iovs[i].iov_len = SS_UDP_MAX_PKT;
+            memset(&io->rx_msgs[i], 0, sizeof(io->rx_msgs[i]));
+            io->rx_msgs[i].msg_hdr.msg_iov = &io->rx_iovs[i];
+            io->rx_msgs[i].msg_hdr.msg_iovlen = 1;
+            io->rx_msgs[i].msg_hdr.msg_name = &io->rx_addrs[i];
+            io->rx_msgs[i].msg_hdr.msg_namelen = sizeof(io->rx_addrs[i]);
+        }
+
+        int nrecv = recvmmsg(w->fd, io->rx_msgs, (unsigned int)want, MSG_DONTWAIT, NULL);
+        if (nrecv <= 0) {
+            if (nrecv < 0 && errno == EINTR) continue;
+            break;
+        }
+        s->last_active_ms = now_ms;
+        processed += (size_t)nrecv;
+
+        unsigned int out_n = 0;
+        for (int i = 0; i < nrecv; i++) {
+            size_t plen = io->rx_msgs[i].msg_len;
+            if (plen == 0) continue;
+            size_t wlen = udp_encode_upstream_packet(s, (const struct sockaddr *)&io->rx_addrs[i],
+                                                     io->rx_bufs[i], plen, now_sec,
+                                                     io->body, io->tx_bufs[out_n], SS_UDP_MAX_PKT);
+            if (wlen == 0) continue;
+            io->tx_iovs[out_n].iov_base = io->tx_bufs[out_n];
+            io->tx_iovs[out_n].iov_len = wlen;
+            memset(&io->tx_msgs[out_n], 0, sizeof(io->tx_msgs[out_n]));
+            io->tx_msgs[out_n].msg_hdr.msg_iov = &io->tx_iovs[out_n];
+            io->tx_msgs[out_n].msg_hdr.msg_iovlen = 1;
+            io->tx_msgs[out_n].msg_hdr.msg_name = &s->client_addr;
+            io->tx_msgs[out_n].msg_hdr.msg_namelen = s->client_addr_len;
+            out_n++;
+        }
+
+        if (out_n > 0) {
+            int nsent;
+            do {
+                nsent = sendmmsg(s->srv->listen_fd, io->tx_msgs, out_n, SS_SEND_FLAGS);
+            } while (nsent < 0 && errno == EINTR);
+            if (nsent > 0) {
+                for (int i = 0; i < nsent; i++) {
+                    s->srv->bytes_tx += (uint64_t)io->tx_msgs[i].msg_len;
+                }
+                if ((unsigned int)nsent < out_n) {
+                    s->srv->tx_drops += (uint64_t)(out_n - (unsigned int)nsent);
+                }
+            } else {
+                s->srv->tx_drops += (uint64_t)out_n;
+            }
+        }
+
+        if ((size_t)nrecv < want) break;
+    }
+#else
+    size_t processed = 0;
+    while (processed < SS_UDP_TICK_BUDGET) {
         struct sockaddr_storage from;
         socklen_t flen = sizeof(from);
-        ssize_t n = recvfrom(w->fd, ubuf, sizeof(ubuf), 0, (struct sockaddr *)&from, &flen);
+        ssize_t n = recvfrom(w->fd, io->ubuf, sizeof(io->ubuf), 0, (struct sockaddr *)&from, &flen);
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
             break;
         }
+        processed++;
         s->last_active_ms = now_ms;
 
-        ss_addr_t src;
-        if (ss_addr_from_sockaddr(&src, (const struct sockaddr *)&from) != 0) continue;
-        uint8_t addr_enc[270];
-        int alen = ss_addr_encode_socks(&src, addr_enc, sizeof(addr_enc));
-        if (alen <= 0) continue;
-
-        uint16_t pad_len = (src.port == 53 && (size_t)n < 900) ? ss_crypto_random_range(1, 32) : 0;
-        uint64_t spkt_id = s->server_pkt_id++;
-        size_t rb = 0;
-
-        if (cfg->cipher == SS_CIPHER_2022_BLAKE3_CHACHA20_POLY1305) {
-            if (24 + 16 + 16 + 1 + 8 + 8 + 2 + pad_len + (size_t)alen + (size_t)n > sizeof(wire)) continue;
-            ss_write_u64be(body + rb, s->server_sid);  rb += 8;
-            ss_write_u64be(body + rb, spkt_id);        rb += 8;
-            body[rb++] = 0x01; /* HeaderTypeServerPacket */
-            ss_write_u64be(body + rb, now_sec);        rb += 8;
-            ss_write_u64be(body + rb, s->client_sid);  rb += 8;
-            ss_write_u16be(body + rb, pad_len);        rb += 2;
-            if (pad_len > 0) {
-                ss_crypto_random_bytes(body + rb, pad_len);
-                rb += pad_len;
-            }
-            memcpy(body + rb, addr_enc, (size_t)alen); rb += (size_t)alen;
-            memcpy(body + rb, ubuf, (size_t)n);        rb += (size_t)n;
-
-            ss_crypto_random_bytes(wire, SS2022_XCHACHA_NONCE_LEN);
-            if (ss_aead_oneshot_encrypt(cfg->cipher, s->upsk, 32,
-                                        wire, SS2022_XCHACHA_NONCE_LEN,
-                                        body, rb, wire + SS2022_XCHACHA_NONCE_LEN) == 0) {
-                size_t wlen = SS2022_XCHACHA_NONCE_LEN + rb + SS2022_AEAD_TAG_LEN;
-                ssize_t sent = sendto(s->srv->listen_fd, wire, wlen, SS_SEND_FLAGS,
-                                      (const struct sockaddr *)&s->client_addr, s->client_addr_len);
-                if (sent > 0) s->srv->bytes_tx += (uint64_t)sent;
-            }
-        } else {
-            if (16 + 16 + 1 + 8 + 8 + 2 + pad_len + (size_t)alen + (size_t)n > sizeof(wire)) continue;
-            uint8_t sep_plain[16];
-            ss_write_u64be(sep_plain, s->server_sid);
-            ss_write_u64be(sep_plain + 8, spkt_id);
-            if (ss2022_aes_ecb_block_ctx(s->upsk_ecb_enc, true, sep_plain, wire) != 0) continue;
-
-            body[rb++] = 0x01;
-            ss_write_u64be(body + rb, now_sec);        rb += 8;
-            ss_write_u64be(body + rb, s->client_sid);  rb += 8;
-            ss_write_u16be(body + rb, pad_len);        rb += 2;
-            if (pad_len > 0) {
-                ss_crypto_random_bytes(body + rb, pad_len);
-                rb += pad_len;
-            }
-            memcpy(body + rb, addr_enc, (size_t)alen); rb += (size_t)alen;
-            memcpy(body + rb, ubuf, (size_t)n);        rb += (size_t)n;
-
-            if (ss_aead_encrypt_with_nonce(&s->server_aead, sep_plain + 4, body, rb, wire + 16) == 0) {
-                size_t wlen = 16 + rb + SS2022_AEAD_TAG_LEN;
-                ssize_t sent = sendto(s->srv->listen_fd, wire, wlen, SS_SEND_FLAGS,
-                                      (const struct sockaddr *)&s->client_addr, s->client_addr_len);
-                if (sent > 0) s->srv->bytes_tx += (uint64_t)sent;
+        size_t wlen = udp_encode_upstream_packet(s, (const struct sockaddr *)&from,
+                                                 io->ubuf, (size_t)n, now_sec,
+                                                 io->body, io->wire, sizeof(io->wire));
+        if (wlen > 0) {
+            ssize_t sent = sendto(s->srv->listen_fd, io->wire, wlen, SS_SEND_FLAGS,
+                                  (const struct sockaddr *)&s->client_addr, s->client_addr_len);
+            if (sent > 0) {
+                s->srv->bytes_tx += (uint64_t)sent;
+            } else {
+                s->srv->tx_drops++;
             }
         }
     }
+#endif
 }
 
 static udp_sess_t *udp_find_sess(ss_udp_server_t *srv, uint64_t client_sid) {
@@ -276,13 +393,27 @@ static void udp_send_outbound(ss_udp_server_t *srv, udp_sess_t *sess,
         *pfd = fd;
         ss_io_start(srv->loop, pio, fd, SS_EV_READ, udp_upstream_io_cb, sess);
     }
-    ssize_t unused = sendto(*pfd, udata, udata_len, SS_SEND_FLAGS, (const struct sockaddr *)dst_ss, dst_len);
-    (void)unused;
+    ssize_t sent = sendto(*pfd, udata, udata_len, SS_SEND_FLAGS, (const struct sockaddr *)dst_ss, dst_len);
+    if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS)) {
+        srv->tx_drops++;
+    }
+}
+
+static void udp_pending_unlink(udp_pending_dns_t *p) {
+    if (!p || !p->srv) return;
+    if (p->prev) p->prev->next = p->next;
+    else p->srv->pending_dns = p->next;
+    if (p->next) p->next->prev = p->prev;
+    p->prev = NULL;
+    p->next = NULL;
 }
 
 static void udp_dns_done_cb(const struct sockaddr_storage *addrs, const socklen_t *lens, size_t count, void *arg) {
     udp_pending_dns_t *p = (udp_pending_dns_t *)arg;
     if (!p) return;
+    p->dns_req = NULL;
+    udp_pending_unlink(p);
+
     if (count > 0 && p->srv && p->sess_idx < SS_UDP_MAX_SESSIONS) {
         udp_sess_t *sess = &p->srv->sessions[p->sess_idx];
         if (sess->in_use && sess->gen == p->sess_gen) {
@@ -294,6 +425,157 @@ static void udp_dns_done_cb(const struct sockaddr_storage *addrs, const socklen_
     free(p);
 }
 
+static void udp_process_client_packet(ss_udp_server_t *srv,
+                                      size_t eih_len,
+                                      const uint8_t *pkt,
+                                      size_t pkt_len,
+                                      const struct sockaddr_storage *from,
+                                      socklen_t flen,
+                                      uint64_t now_ms,
+                                      uint64_t now_sec,
+                                      uint8_t *plain) {
+    const ss_srv_config_t *cfg = srv->cfg;
+    uint64_t client_sid = 0, pkt_id = 0;
+    uint8_t upsk[32];
+    bool has_upsk = false;
+    size_t pos = 0, plain_len = 0;
+    udp_sess_t *sess = NULL;
+
+    if (cfg->cipher == SS_CIPHER_2022_BLAKE3_CHACHA20_POLY1305) {
+        if (pkt_len < SS2022_XCHACHA_NONCE_LEN + SS2022_AEAD_TAG_LEN + 27) return;
+        memcpy(upsk, cfg->psks[cfg->psk_count - 1], 32);
+        has_upsk = true;
+        plain_len = pkt_len - SS2022_XCHACHA_NONCE_LEN - SS2022_AEAD_TAG_LEN;
+        if (ss_aead_oneshot_decrypt(cfg->cipher, upsk, 32,
+                                    pkt, SS2022_XCHACHA_NONCE_LEN,
+                                    pkt + SS2022_XCHACHA_NONCE_LEN,
+                                    pkt_len - SS2022_XCHACHA_NONCE_LEN, plain) != 0) {
+            sodium_memzero(upsk, sizeof(upsk));
+            return;
+        }
+        client_sid = ss_read_u64be(plain);
+        pkt_id = ss_read_u64be(plain + 8);
+        pos = 16;
+        sess = udp_find_sess(srv, client_sid);
+    } else {
+        if (pkt_len < 16 + eih_len + SS2022_AEAD_TAG_LEN + 15) return;
+        uint8_t sep_plain[16];
+        if (ss2022_aes_ecb_block_ctx(srv->ipsk_ecb_dec, false, pkt, sep_plain) != 0) return;
+
+        client_sid = ss_read_u64be(sep_plain);
+        pkt_id = ss_read_u64be(sep_plain + 8);
+        plain_len = pkt_len - 16 - eih_len - SS2022_AEAD_TAG_LEN;
+
+        /* Fast path: existing session reuses pre-expanded AES-GCM context (no BLAKE3 KDF, no key schedule!) */
+        sess = udp_find_sess(srv, client_sid);
+        if (sess) {
+            if (ss_aead_decrypt_with_nonce(&sess->client_aead, sep_plain + 4,
+                                           pkt + 16 + eih_len, pkt_len - 16 - eih_len, plain) != 0) {
+                return;
+            }
+        } else {
+            if (ss2022_resolve_udp_psk(cfg, sep_plain, pkt + 16, eih_len, upsk, NULL) != 0) return;
+            has_upsk = true;
+            uint8_t c_subkey[32];
+            ss2022_derive_session_subkey(upsk, cfg->key_len, sep_plain, 8, c_subkey);
+            int dec_rc = ss_aead_oneshot_decrypt(cfg->cipher, c_subkey, cfg->key_len,
+                                                 sep_plain + 4, SS2022_AEAD_NONCE_LEN,
+                                                 pkt + 16 + eih_len,
+                                                 pkt_len - 16 - eih_len, plain);
+            sodium_memzero(c_subkey, sizeof(c_subkey));
+            if (dec_rc != 0) {
+                sodium_memzero(upsk, sizeof(upsk));
+                return;
+            }
+        }
+        pos = 0;
+    }
+
+    if (plain_len < pos + 11) {
+        if (has_upsk) sodium_memzero(upsk, sizeof(upsk));
+        return;
+    }
+    uint8_t mtype = plain[pos++];
+    uint64_t ts = ss_read_u64be(plain + pos); pos += 8;
+    uint16_t pad_len = ss_read_u16be(plain + pos); pos += 2;
+    if (mtype != 0x00 || !ss2022_validate_timestamp(ts, now_sec)) {
+        if (has_upsk) sodium_memzero(upsk, sizeof(upsk));
+        return;
+    }
+    if (pad_len > SS2022_MAX_PADDING || plain_len < pos + pad_len) {
+        if (has_upsk) sodium_memzero(upsk, sizeof(upsk));
+        return;
+    }
+    pos += pad_len;
+
+    ss_addr_t target;
+    int alen = ss_addr_decode_socks(&target, plain + pos, plain_len - pos);
+    if (alen <= 0) {
+        if (has_upsk) sodium_memzero(upsk, sizeof(upsk));
+        return;
+    }
+    pos += (size_t)alen;
+
+    if (!sess) {
+        sess = udp_create_sess(srv, client_sid, from, flen, upsk);
+        if (has_upsk) sodium_memzero(upsk, sizeof(upsk));
+        if (!sess) return;
+        if (!ss_replay_window_accept(&sess->replay, pkt_id)) return;
+    } else {
+        if (has_upsk) sodium_memzero(upsk, sizeof(upsk));
+        /* Validate replay window BEFORE migrating client_addr so replayed spoofed packets
+         * cannot hijack return traffic for an active session. */
+        if (!ss_replay_window_accept(&sess->replay, pkt_id)) return;
+        sess->client_addr = *from;
+        sess->client_addr_len = flen;
+    }
+    sess->last_active_ms = now_ms;
+
+    const uint8_t *udata = plain + pos;
+    size_t udata_len = plain_len - pos;
+
+    struct sockaddr_storage dst_ss;
+    socklen_t dst_len = 0;
+    if (target.atyp == SS_ATYP_DOMAIN) {
+        int fast = ss_dns_resolve_fast(target.u.domain, target.port,
+                                       cfg->prefer_ipv4, cfg->ipv4_only, cfg->block_private,
+                                       &dst_ss, &dst_len, 1);
+        if (fast < 0) return;
+        if (fast == 0) {
+            /* Non-blocking async DNS so UDP domain miss never stalls the event loop */
+            udp_pending_dns_t *p = (udp_pending_dns_t *)calloc(1, sizeof(*p));
+            if (!p) return;
+            p->srv = srv;
+            p->sess_idx = (size_t)(sess - srv->sessions);
+            p->sess_gen = sess->gen;
+            p->payload_len = udata_len;
+            if (udata_len > 0) {
+                p->payload = (uint8_t *)malloc(udata_len);
+                if (!p->payload) { free(p); return; }
+                memcpy(p->payload, udata, udata_len);
+            }
+            p->dns_req = ss_dns_resolve_async(srv->loop, target.u.domain, target.port,
+                                              cfg->prefer_ipv4, cfg->ipv4_only, cfg->block_private,
+                                              udp_dns_done_cb, p);
+            if (!p->dns_req) {
+                free(p->payload);
+                free(p);
+                return;
+            }
+            p->next = srv->pending_dns;
+            if (srv->pending_dns) srv->pending_dns->prev = p;
+            srv->pending_dns = p;
+            return;
+        }
+    } else {
+        if (cfg->ipv4_only && target.atyp == SS_ATYP_IPV6) return;
+        if (ss_addr_to_sockaddr(&target, &dst_ss, &dst_len) != 0) return;
+        if (cfg->block_private && ss_addr_is_private_or_loopback((const struct sockaddr *)&dst_ss)) return;
+    }
+
+    udp_send_outbound(srv, sess, &dst_ss, dst_len, udata, udata_len);
+}
+
 static void udp_listen_io_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
     (void)loop;
     if (!(events & SS_EV_READ)) return;
@@ -301,150 +583,59 @@ static void udp_listen_io_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
     const ss_srv_config_t *cfg = srv->cfg;
     size_t eih_len = (cfg->user_count > 0) ? 16 : ((cfg->psk_count > 1) ? ((cfg->psk_count - 1) * 16) : 0);
 
-    static _Thread_local uint8_t pkt[65536];
-    static _Thread_local uint8_t plain[65536];
-
+    udp_io_batch_t *io = srv->io_batch;
     uint64_t now_ms = ss_now_ms();
     uint64_t now_sec = ss_epoch_sec();
 
-    while (1) {
+#ifdef __linux__
+    size_t processed = 0;
+    while (processed < SS_UDP_TICK_BUDGET) {
+        size_t want = SS_UDP_TICK_BUDGET - processed;
+        if (want > SS_UDP_BATCH_SIZE) want = SS_UDP_BATCH_SIZE;
+
+        for (size_t i = 0; i < want; i++) {
+            io->rx_iovs[i].iov_base = io->rx_bufs[i];
+            io->rx_iovs[i].iov_len = SS_UDP_MAX_PKT;
+            memset(&io->rx_msgs[i], 0, sizeof(io->rx_msgs[i]));
+            io->rx_msgs[i].msg_hdr.msg_iov = &io->rx_iovs[i];
+            io->rx_msgs[i].msg_hdr.msg_iovlen = 1;
+            io->rx_msgs[i].msg_hdr.msg_name = &io->rx_addrs[i];
+            io->rx_msgs[i].msg_hdr.msg_namelen = sizeof(io->rx_addrs[i]);
+        }
+
+        int nrecv = recvmmsg(srv->listen_fd, io->rx_msgs, (unsigned int)want, MSG_DONTWAIT, NULL);
+        if (nrecv <= 0) {
+            if (nrecv < 0 && errno == EINTR) continue;
+            break;
+        }
+        processed += (size_t)nrecv;
+
+        for (int i = 0; i < nrecv; i++) {
+            size_t pkt_len = io->rx_msgs[i].msg_len;
+            if (pkt_len == 0) continue;
+            srv->bytes_rx += (uint64_t)pkt_len;
+            udp_process_client_packet(srv, eih_len, io->rx_bufs[i], pkt_len,
+                                      &io->rx_addrs[i], io->rx_msgs[i].msg_hdr.msg_namelen,
+                                      now_ms, now_sec, io->plain);
+        }
+
+        if ((size_t)nrecv < want) break;
+    }
+#else
+    size_t processed = 0;
+    while (processed < SS_UDP_TICK_BUDGET) {
         struct sockaddr_storage from;
         socklen_t flen = sizeof(from);
-        ssize_t n = recvfrom(srv->listen_fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&from, &flen);
+        ssize_t n = recvfrom(srv->listen_fd, io->pkt, sizeof(io->pkt), 0, (struct sockaddr *)&from, &flen);
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
             break;
         }
+        processed++;
         srv->bytes_rx += (uint64_t)n;
-        size_t pkt_len = (size_t)n;
-
-        uint64_t client_sid = 0, pkt_id = 0;
-        uint8_t upsk[32];
-        size_t pos = 0, plain_len = 0;
-        udp_sess_t *sess = NULL;
-
-        if (cfg->cipher == SS_CIPHER_2022_BLAKE3_CHACHA20_POLY1305) {
-            if (pkt_len < SS2022_XCHACHA_NONCE_LEN + SS2022_AEAD_TAG_LEN + 27) continue;
-            memcpy(upsk, cfg->psks[cfg->psk_count - 1], 32);
-            plain_len = pkt_len - SS2022_XCHACHA_NONCE_LEN - SS2022_AEAD_TAG_LEN;
-            if (ss_aead_oneshot_decrypt(cfg->cipher, upsk, 32,
-                                        pkt, SS2022_XCHACHA_NONCE_LEN,
-                                        pkt + SS2022_XCHACHA_NONCE_LEN,
-                                        pkt_len - SS2022_XCHACHA_NONCE_LEN, plain) != 0) {
-                continue;
-            }
-            client_sid = ss_read_u64be(plain);
-            pkt_id = ss_read_u64be(plain + 8);
-            pos = 16;
-            sess = udp_find_sess(srv, client_sid);
-        } else {
-            if (pkt_len < 16 + eih_len + SS2022_AEAD_TAG_LEN + 15) continue;
-            uint8_t sep_plain[16];
-            if (ss2022_aes_ecb_block_ctx(srv->ipsk_ecb_dec, false, pkt, sep_plain) != 0) continue;
-
-            client_sid = ss_read_u64be(sep_plain);
-            pkt_id = ss_read_u64be(sep_plain + 8);
-            plain_len = pkt_len - 16 - eih_len - SS2022_AEAD_TAG_LEN;
-
-            /* Fast path: existing session reuses pre-expanded AES-GCM context (no BLAKE3 KDF, no key schedule!) */
-            sess = udp_find_sess(srv, client_sid);
-            if (sess) {
-                if (ss_aead_decrypt_with_nonce(&sess->client_aead, sep_plain + 4,
-                                               pkt + 16 + eih_len, pkt_len - 16 - eih_len, plain) != 0) {
-                    continue;
-                }
-            } else {
-                if (ss2022_resolve_udp_psk(cfg, sep_plain, pkt + 16, eih_len, upsk, NULL) != 0) continue;
-                uint8_t c_subkey[32];
-                ss2022_derive_session_subkey(upsk, cfg->key_len, sep_plain, 8, c_subkey);
-                int dec_rc = ss_aead_oneshot_decrypt(cfg->cipher, c_subkey, cfg->key_len,
-                                                     sep_plain + 4, SS2022_AEAD_NONCE_LEN,
-                                                     pkt + 16 + eih_len,
-                                                     pkt_len - 16 - eih_len, plain);
-                sodium_memzero(c_subkey, sizeof(c_subkey));
-                if (dec_rc != 0) {
-                    sodium_memzero(upsk, sizeof(upsk));
-                    continue;
-                }
-            }
-            pos = 0;
-        }
-
-        if (plain_len < pos + 11) {
-            sodium_memzero(upsk, sizeof(upsk));
-            continue;
-        }
-        uint8_t mtype = plain[pos++];
-        uint64_t ts = ss_read_u64be(plain + pos); pos += 8;
-        uint16_t pad_len = ss_read_u16be(plain + pos); pos += 2;
-        if (mtype != 0x00 || !ss2022_validate_timestamp(ts, now_sec)) {
-            sodium_memzero(upsk, sizeof(upsk));
-            continue;
-        }
-        if (pad_len > SS2022_MAX_PADDING || plain_len < pos + pad_len) {
-            sodium_memzero(upsk, sizeof(upsk));
-            continue;
-        }
-        pos += pad_len;
-
-        ss_addr_t target;
-        int alen = ss_addr_decode_socks(&target, plain + pos, plain_len - pos);
-        if (alen <= 0) {
-            sodium_memzero(upsk, sizeof(upsk));
-            continue;
-        }
-        pos += (size_t)alen;
-
-        if (!sess) {
-            sess = udp_create_sess(srv, client_sid, &from, flen, upsk);
-        } else {
-            sess->client_addr = from;
-            sess->client_addr_len = flen;
-        }
-        sodium_memzero(upsk, sizeof(upsk));
-        if (!sess) continue;
-        if (!ss_replay_window_accept(&sess->replay, pkt_id)) continue;
-        sess->last_active_ms = now_ms;
-
-        const uint8_t *udata = plain + pos;
-        size_t udata_len = plain_len - pos;
-
-        struct sockaddr_storage dst_ss;
-        socklen_t dst_len = 0;
-        if (target.atyp == SS_ATYP_DOMAIN) {
-            int fast = ss_dns_resolve_fast(target.u.domain, target.port,
-                                           cfg->prefer_ipv4, cfg->ipv4_only, cfg->block_private,
-                                           &dst_ss, &dst_len, 1);
-            if (fast < 0) continue;
-            if (fast == 0) {
-                /* Non-blocking async DNS so UDP domain miss never stalls the event loop! */
-                udp_pending_dns_t *p = (udp_pending_dns_t *)calloc(1, sizeof(*p));
-                if (!p) continue;
-                p->srv = srv;
-                p->sess_idx = (size_t)(sess - srv->sessions);
-                p->sess_gen = sess->gen;
-                p->payload_len = udata_len;
-                if (udata_len > 0) {
-                    p->payload = (uint8_t *)malloc(udata_len);
-                    if (!p->payload) { free(p); continue; }
-                    memcpy(p->payload, udata, udata_len);
-                }
-                if (!ss_dns_resolve_async(srv->loop, target.u.domain, target.port,
-                                          cfg->prefer_ipv4, cfg->ipv4_only, cfg->block_private,
-                                          udp_dns_done_cb, p)) {
-                    free(p->payload);
-                    free(p);
-                }
-                continue;
-            }
-        } else {
-            if (cfg->ipv4_only && target.atyp == SS_ATYP_IPV6) continue;
-            if (ss_addr_to_sockaddr(&target, &dst_ss, &dst_len) != 0) continue;
-            if (cfg->block_private && ss_addr_is_private_or_loopback((const struct sockaddr *)&dst_ss)) continue;
-        }
-
-        udp_send_outbound(srv, sess, &dst_ss, dst_len, udata, udata_len);
+        udp_process_client_packet(srv, eih_len, io->pkt, (size_t)n, &from, flen, now_ms, now_sec, io->plain);
     }
+#endif
 }
 
 static void udp_maint_cb(ss_loop_t *loop, ss_timer_t *t) {
@@ -500,6 +691,12 @@ ss_udp_server_t *ss_udp_server_start(ss_loop_t *loop, const ss_srv_config_t *cfg
         close(fd);
         return NULL;
     }
+    srv->io_batch = (udp_io_batch_t *)calloc(1, sizeof(*srv->io_batch));
+    if (!srv->io_batch) {
+        close(fd);
+        free(srv);
+        return NULL;
+    }
     srv->loop = loop;
     srv->cfg = cfg;
     srv->listen_fd = fd;
@@ -507,6 +704,7 @@ ss_udp_server_t *ss_udp_server_start(ss_loop_t *loop, const ss_srv_config_t *cfg
         srv->ipsk_ecb_dec = ss2022_aes_ecb_ctx_new(cfg->psks[0], cfg->key_len, false);
         if (!srv->ipsk_ecb_dec) {
             close(fd);
+            free(srv->io_batch);
             free(srv);
             return NULL;
         }
@@ -528,6 +726,16 @@ void ss_udp_server_stop(ss_udp_server_t *srv) {
         close(srv->listen_fd);
         srv->listen_fd = -1;
     }
+    while (srv->pending_dns) {
+        udp_pending_dns_t *p = srv->pending_dns;
+        udp_pending_unlink(p);
+        if (p->dns_req) {
+            ss_dns_cancel(p->dns_req);
+            p->dns_req = NULL;
+        }
+        free(p->payload);
+        free(p);
+    }
     for (size_t i = 0; i < SS_UDP_MAX_SESSIONS; i++) {
         if (srv->sessions[i].in_use) {
             udp_sess_close(&srv->sessions[i]);
@@ -537,9 +745,11 @@ void ss_udp_server_stop(ss_udp_server_t *srv) {
         EVP_CIPHER_CTX_free(srv->ipsk_ecb_dec);
         srv->ipsk_ecb_dec = NULL;
     }
+    free(srv->io_batch);
     free(srv);
 }
 
 uint64_t ss_udp_server_active_sessions(const ss_udp_server_t *srv) { return srv ? srv->active_sessions : 0; }
 uint64_t ss_udp_server_bytes_tx(const ss_udp_server_t *srv)        { return srv ? srv->bytes_tx : 0; }
 uint64_t ss_udp_server_bytes_rx(const ss_udp_server_t *srv)        { return srv ? srv->bytes_rx : 0; }
+uint64_t ss_udp_server_tx_drops(const ss_udp_server_t *srv)        { return srv ? srv->tx_drops : 0; }

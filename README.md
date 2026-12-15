@@ -8,20 +8,20 @@ A lightweight, high-performance, native C11 **Shadowsocks 2022 (SIP022 + SIP023)
 
 - **Full SIP022 + SIP023 Protocol Support**:
   - Ciphers: `2022-blake3-aes-256-gcm`, `2022-blake3-aes-128-gcm`, `2022-blake3-chacha20-poly1305`
-  - Single-user PSK and multi-user **SIP023 Extensible Identity Header (EIH)** (`iPSK:uPSK`) for both TCP and UDP
-  - Built-in pure-C BLAKE3 key derivation + OpenSSL (`libcrypto`) / libsodium hardware-accelerated AEAD
+  - Single-user PSK and multi-user **SIP023 Extensible Identity Header (EIH)** (`iPSK:uPSK`) for both TCP and UDP (with precomputed PSK hashes)
+  - Built-in pure-C BLAKE3 key derivation + OpenSSL 3 pre-fetched `EVP_CIPHER` (`libcrypto`) / libsodium hardware-accelerated AEAD
 - **Dual-Stack IPv4 + IPv6 (TCP + UDP)**:
   - Single socket listens on `::` with `IPV6_V6ONLY=0` by default, accepting both IPv4 and IPv6 clients simultaneously
-  - Full-Cone NAT per-session dual-stack UDP relay (`AF_INET` + `AF_INET6`) with **O(1) hash session table** (up to 2,048 sessions, `300s` default timeout), **pre-expanded `EVP_CIPHER_CTX`**, non-blocking async DNS, and 4 MiB socket buffers for smooth **YouTube 4K / Google QUIC (HTTP/3)**
+  - Full-Cone NAT per-session dual-stack UDP relay (`AF_INET` + `AF_INET6`) with **O(1) hash session table** (up to 2,048 sessions, `300s` default timeout), **Linux `recvmmsg()` / `sendmmsg()` 32-packet batching** (256-packet tick budget), **pre-expanded `EVP_CIPHER_CTX`**, non-blocking async DNS with clean shutdown cancellation, and 4 MiB listen / 2 MiB outbound socket buffers (8 MiB / 4 MiB kernel) for smooth **YouTube 4K / Google QUIC (HTTP/3)**
 - **Tuned for YouTube, Gemini, Antigravity & Google**:
-  - **Multi-core Linux `SO_REUSEPORT` worker threads** (`-w/--workers`, auto-scaled 1–8 CPU cores) compiled with `-O3`
-  - **IPv4-first non-blocking outbound DNS** (`prefer_ipv4: true`, 256-entry 60s cache) with automatic IPv6 fallback — prevents Google CAPTCHA/rate-limiting on VPS IPv6 subnets while keeping full IPv6 reachability
-  - **2 MiB bidirectional TCP backpressure**, 64 KiB AEAD chunks with batched flush, **TCP Fast Open** (`tcp_fast_open: true`), proper **TCP half-close** (`shutdown(SHUT_WR)`), `TCP_NODELAY`, and Linux TCP keepalive (`15s/10s/3`) for long-lived **Gemini / Antigravity gRPC & HTTP/2** streams
-  - Native Linux `epoll` + `signalfd` event loop (and macOS `kqueue` fallback)
+  - **Multi-core Linux `SO_REUSEPORT` worker threads** (`-w/--workers`, auto-scaled 1–8 CPU cores) compiled with `-O3` and **full ELF hardening** (`PIE`, `NX`, `Full RELRO`, `Stack Canary`, `FORTIFY_SOURCE=3`)
+  - **Bounded 4-thread persistent DNS worker pool** (1 MiB stack each) with **O(1) 2,048-entry hashed cache** (`300s` positive TTL, `5s` NXDOMAIN negative cache) and **IPv4-first** outbound resolution (`prefer_ipv4: true`) with automatic IPv6 fallback — prevents Google CAPTCHA/rate-limiting on VPS IPv6 subnets without spawning per-query threads
+  - **Zero-spin `epoll` + `signalfd` event loop** (automatically unregisters `SS_EV_NONE` watchers so backpressured or half-closed sockets never spin on `EPOLLHUP`/`EPOLLERR`; atomic `_Atomic bool` loop shutdown; macOS `kqueue` fallback)
+  - **2 MiB bidirectional TCP backpressure**, zero-copy client `recv` directly into `c_rx`, automatic shrink-back for drained burst buffers (`>512 KiB` → `128 KiB`), 64 KiB AEAD chunks, **TCP Fast Open** (`qlen=256`, `listen=4096`), proper **TCP half-close** (`shutdown(SHUT_WR)`), `TCP_NODELAY`, `CLOCK_MONOTONIC_COARSE`, and Linux TCP keepalive (`15s/10s/3`) for long-lived **Gemini / Antigravity gRPC & HTTP/2** streams
 - **Active-Probe & Abuse Hardening**:
-  - TCP **Salt Replay Filter** (16,384-bucket hash table, 65s window) rejecting handshake replay probes
-  - `±30s` timestamp validation and 2048-packet UDP sliding-window anti-replay
-  - **SSRF protection** (`block_private: true` by default) blocking outbound connections to loopback/private/link-local IPs
+  - TCP **Salt Replay Filter** (16,384-bucket hash table, 65s window, full 16-slot probe scan) rejecting handshake replay probes
+  - `±30s` timestamp validation and 2048-packet UDP sliding-window anti-replay (enforced **before** client address migration to prevent spoofed-replay session hijacking)
+  - **Comprehensive SSRF protection** (`block_private: true` by default) blocking loopback, RFC1918, `0.0.0.0/8`, `100.64.0.0/10` (CGNAT), `192.0.0.0/24`, `198.18.0.0/15`, link-local, multicast/reserved, IPv6 ULA/multicast, and IPv4-mapped/NAT64 (`64:ff9b::/96`) private targets, plus NUL-byte domain rejection and strict `1..65535` port validation
 
 ## Quick Start on Debian 13 (Trixie)
 
@@ -35,12 +35,15 @@ make package
 scp dist/ss2022-server-1.0.0.tar.gz root@YOUR_SERVER_IP:/tmp/
 ```
 
-On Debian 13, unpack and run the one-click installer (checks port conflicts via `ss -tulnp`, installs dependencies, builds with `-O3`, tests, creates dedicated `ss2022` user, auto-detects IPv6 & public NAT IP via `api.ipify.org`, generates multi-port keys, loads `tcp_bbr` + 32 MiB `sysctl` + hardened `systemd`, opens `ufw`/`nftables` ports, and prints `ss://` URIs):
+On Debian 13, unpack and run the one-click installer (checks port conflicts via `ss -tulnp`, installs dependencies, builds with hardened `-O3`, tests, backs up any previous binary, creates dedicated `ss2022` user, auto-detects IPv6 & public NAT IP via `api.ipify.org`, generates multi-port keys, loads `tcp_bbr` + 16 MiB `sysctl` + hardened `systemd`, opens `ufw`/`nftables` ports, verifies ELF hardening & NTP sync, and prints `ss://` URIs):
 
 ```bash
 tar -xzf /tmp/ss2022-server-1.0.0.tar.gz -C /tmp
 cd /tmp/ss2022-server-1.0.0
 sudo bash scripts/install-debian13.sh --ports 8388,8443,9000
+
+# In-place upgrade on an existing server (preserves /etc/ss2022/server.json untouched):
+sudo bash scripts/install-debian13.sh --upgrade
 ```
 
 You can also build a native `.deb` package on Debian 13 with `make deb` (outputs `dist/ss2022-server_<version>_<arch>.deb`).
@@ -171,9 +174,9 @@ View live logs:
 sudo journalctl -u ss2022-server -f
 ```
 
-### 2. Enable TCP BBR, Low-Latency Streaming & 32 MiB UDP/TCP Buffers
+### 2. Enable TCP BBR, Low-Latency Streaming & 16 MiB UDP/TCP Buffers
 
-`deploy/sysctl-bbr.conf` enables `fq` + `bbr`, **32 MiB** TCP/UDP socket buffer ceilings (`rmem_max`/`wmem_max=33554432`, `rmem_default`/`wmem_default=262144` for YouTube 4K/QUIC), and low-latency high-concurrency tuning (`tcp_slow_start_after_idle=0`, `tcp_notsent_lowat=16384`, `tcp_window_scaling/timestamps/sack/tw_reuse=1`, `tcp_fin_timeout=15`, `somaxconn=8192`, `netdev_max_backlog=16384`, `tcp_max_syn_backlog=8192`, expanded `ip_local_port_range`):
+`deploy/sysctl-bbr.conf` enables `fq` + `bbr`, **16 MiB** TCP/UDP socket buffer ceilings (`rmem_max`/`wmem_max=16777216`, `rmem_default`/`wmem_default=262144` — tuned for 2 GiB VPSes so high-BDP bursts do not exhaust default `tcp_mem`; on 4+ GiB RAM hosts you can raise the ceiling to `33554432`), and low-latency high-concurrency tuning (`tcp_fastopen=3`, `tcp_slow_start_after_idle=0`, `tcp_notsent_lowat=16384`, `tcp_window_scaling/timestamps/sack/tw_reuse=1`, `tcp_fin_timeout=15`, `somaxconn=8192`, `netdev_max_backlog=16384`, `tcp_max_syn_backlog=8192`, expanded `ip_local_port_range`):
 
 ```bash
 sudo modprobe tcp_bbr 2>/dev/null || true
@@ -238,7 +241,7 @@ ss2022-server <command> [options]
 
 ```text
 shadowsocks-server-remake/
-├── Makefile                        # Linux (Debian 13) + macOS auto-detect build (-O3)
+├── Makefile                        # Linux (Debian 13) hardened (-O3, PIE, Full RELRO, Canary, FORTIFY=3) + macOS build
 ├── include/ss2022_srv.h            # Shared types, buffers, sockets, SSRF & endian helpers
 ├── third_party/blake3/             # Pure-C BLAKE3 implementation
 ├── src/
@@ -254,7 +257,7 @@ shadowsocks-server-remake/
 ├── deploy/
 │   ├── ss2022-server.service       # Hardened systemd unit (dedicated ss2022 user, single/multi-port)
 │   ├── ss2022-server@.service      # Optional systemd template unit for per-config processes
-│   └── sysctl-bbr.conf             # BBR + 32 MiB buffers + low-latency streaming sysctl profile
+│   └── sysctl-bbr.conf             # BBR + 16 MiB buffers (2 GiB VPS balanced) + low-latency streaming sysctl profile
 ├── deploy-ss-rust/
 │   ├── deploy-ss-rust.sh           # Reference one-click shadowsocks-rust script for Debian 13
 │   └── README.rust.md              # Shadowsocks-Rust deployment guide (Chinese)

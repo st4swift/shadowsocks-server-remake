@@ -2,6 +2,7 @@
 #include "blake3.h"
 
 #include <json-c/json.h>
+#include <sodium.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -83,11 +84,14 @@ int ss_srv_config_validate_keys(ss_srv_config_t *cfg, char *err, size_t err_len)
         uint8_t raw[64];
         int dec = ss_base64_decode(p, seg_len, raw, sizeof(raw));
         if (dec != (int)cfg->key_len) {
+            sodium_memzero(raw, sizeof(raw));
             if (err) snprintf(err, err_len, "PSK[%zu] decoded to %d bytes, expected %zu bytes for %s",
                               cfg->psk_count, dec, cfg->key_len, cfg->method);
             return -1;
         }
         memcpy(cfg->psks[cfg->psk_count], raw, cfg->key_len);
+        blake3_hash_oneshot(cfg->psks[cfg->psk_count], cfg->key_len, cfg->psk_hashes[cfg->psk_count], 16);
+        sodium_memzero(raw, sizeof(raw));
         cfg->psk_count++;
         if (!colon) break;
         p = colon + 1;
@@ -107,11 +111,13 @@ int ss_srv_config_validate_keys(ss_srv_config_t *cfg, char *err, size_t err_len)
             uint8_t raw[64];
             int dec = ss_base64_decode(cfg->users[i].password, strlen(cfg->users[i].password), raw, sizeof(raw));
             if (dec != (int)cfg->key_len) {
+                sodium_memzero(raw, sizeof(raw));
                 if (err) snprintf(err, err_len, "user '%s' PSK decoded to %d bytes, expected %zu",
                                   cfg->users[i].name, dec, cfg->key_len);
                 return -1;
             }
             memcpy(cfg->users[i].psk, raw, cfg->key_len);
+            sodium_memzero(raw, sizeof(raw));
             blake3_hash_oneshot(cfg->users[i].psk, cfg->key_len, cfg->users[i].psk_hash, 16);
         }
     }
@@ -136,7 +142,8 @@ static void parse_server_json_obj(ss_srv_config_t *cfg, struct json_object *obj)
         if (s && s[0]) snprintf(cfg->listen, sizeof(cfg->listen), "%s", s);
     }
     if (json_object_object_get_ex(obj, "port", &v) || json_object_object_get_ex(obj, "server_port", &v)) {
-        cfg->port = (uint16_t)json_object_get_int(v);
+        int port_val = json_object_get_int(v);
+        cfg->port = (port_val >= 1 && port_val <= 65535) ? (uint16_t)port_val : 0;
     }
     if (json_object_object_get_ex(obj, "ipv6_only", &v)) {
         cfg->ipv6_only = json_object_get_boolean(v);

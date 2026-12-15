@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# One-click installer for ss2022-server on Debian 13 (Trixie)
-# Supports single-port & multi-port setup, dedicated ss2022 user, IPv4/IPv6 auto-detect,
-# port conflict checks, BBR + 32 MiB buffer tuning, systemd hardening, and ufw/nftables rules.
+# One-click installer & in-place upgrader for ss2022-server on Debian 13 (Trixie)
+# Supports single-port & multi-port setup, --upgrade (preserves /etc/ss2022/server.json),
+# dedicated ss2022 user, IPv4/IPv6 auto-detect, port conflict checks, hardened build
+# (PIE + Full RELRO + Stack Canary + FORTIFY_SOURCE=3), BBR + 16 MiB sysctl tuning,
+# hardened systemd units, and ufw/nftables rules.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -15,6 +17,7 @@ PUBLIC_HOST=""
 APPLY_BBR=1
 APPLY_FW=1
 FORCE_CFG=0
+UPGRADE_ONLY=0
 NON_INTERACTIVE=0
 UNINSTALL=0
 PURGE=0
@@ -30,8 +33,9 @@ Options:
   --ports <p1,p2,...>   Comma-separated ports (e.g. 8388 or 8388,8443,9000)
   --method <cipher>     2022-blake3-aes-256-gcm (default) | 2022-blake3-aes-128-gcm | 2022-blake3-chacha20-poly1305
   --host <ip/domain>    Public IPv4, IPv6, or domain for ss:// URI output
+  --upgrade             Rebuild, test, back up old binary, and restart while preserving /etc/ss2022/server.json
   --force               Overwrite existing /etc/ss2022/server.json (backs up old file)
-  --no-bbr              Skip sysctl BBR & 32 MiB socket buffer tuning
+  --no-bbr              Skip sysctl BBR & 16 MiB socket buffer tuning
   --no-firewall         Skip automatic ufw/nftables port rules
   -y, --yes             Non-interactive mode (use defaults if --ports omitted)
   --uninstall           Stop service and remove binary + systemd units
@@ -45,6 +49,7 @@ while [[ $# -gt 0 ]]; do
         --ports)        PORTS_ARG="${2:-}"; shift 2 ;;
         --method)       METHOD="${2:-}"; shift 2 ;;
         --host)         PUBLIC_HOST="${2:-}"; shift 2 ;;
+        --upgrade)      UPGRADE_ONLY=1; shift ;;
         --force)        FORCE_CFG=1; shift ;;
         --no-bbr)       APPLY_BBR=0; shift ;;
         --no-firewall)  APPLY_FW=0; shift ;;
@@ -69,7 +74,7 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
     systemctl daemon-reload 2>/dev/null || true
 
     echo "[2/3] Removing binary /usr/local/bin/ss2022-server..."
-    rm -f /usr/local/bin/ss2022-server
+    rm -f /usr/local/bin/ss2022-server /usr/local/bin/ss2022-server.bak
 
     if [[ "$PURGE" -eq 1 ]]; then
         echo "[3/3] Purging /etc/ss2022 and /etc/sysctl.d/99-ss2022-bbr.conf..."
@@ -86,30 +91,53 @@ case "$METHOD" in
     *) echo "[ERROR] Unsupported cipher: $METHOD" >&2; exit 1 ;;
 esac
 
-if [[ -z "$PORTS_ARG" ]]; then
-    if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
-        PORTS_ARG="8388"
-    else
-        read -r -p "Enter port(s) to listen on (comma-separated, e.g. 8388 or 8388,8443,9000) [8388]: " PORTS_ARG
-        PORTS_ARG="${PORTS_ARG:-8388}"
-    fi
-fi
-
-# Parse and validate port list
-IFS=',' read -r -a RAW_PORTS <<< "$PORTS_ARG"
+CFG_PATH="/etc/ss2022/server.json"
 PORTS=()
-for p in "${RAW_PORTS[@]}"; do
-    p="$(echo "$p" | tr -d '[:space:]')"
-    [[ -z "$p" ]] && continue
-    if ! [[ "$p" =~ ^[0-9]+$ ]] || (( p < 1 || p > 65535 )); then
-        echo "[ERROR] Invalid port: '$p' (must be 1..65535)" >&2
+
+if [[ "$UPGRADE_ONLY" -eq 1 ]]; then
+    if [[ ! -f "$CFG_PATH" ]]; then
+        echo "[ERROR] --upgrade requested, but $CFG_PATH does not exist." >&2
         exit 1
     fi
-    PORTS+=("$p")
-done
-if [[ "${#PORTS[@]}" -eq 0 ]]; then
-    echo "[ERROR] No valid ports specified." >&2
-    exit 1
+    FORCE_CFG=0
+    APPLY_FW=0
+    echo "[INFO] Upgrade mode: existing $CFG_PATH will be preserved untouched."
+elif [[ -f "$CFG_PATH" && "$FORCE_CFG" -eq 0 && -z "$PORTS_ARG" ]]; then
+    echo "[INFO] Existing $CFG_PATH detected; keeping current ports/keys (pass --force to regenerate)."
+else
+    if [[ -z "$PORTS_ARG" ]]; then
+        if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
+            PORTS_ARG="8388"
+        else
+            read -r -p "Enter port(s) to listen on (comma-separated, e.g. 8388 or 8388,8443,9000) [8388]: " PORTS_ARG
+            PORTS_ARG="${PORTS_ARG:-8388}"
+        fi
+    fi
+
+    # Parse, validate, and deduplicate port list
+    IFS=',' read -r -a RAW_PORTS <<< "$PORTS_ARG"
+    declare -A SEEN_PORTS=()
+    for p in "${RAW_PORTS[@]}"; do
+        p="$(echo "$p" | tr -d '[:space:]')"
+        [[ -z "$p" ]] && continue
+        if ! [[ "$p" =~ ^[0-9]+$ ]] || (( p < 1 || p > 65535 )); then
+            echo "[ERROR] Invalid port: '$p' (must be 1..65535)" >&2
+            exit 1
+        fi
+        if [[ -n "${SEEN_PORTS[$p]:-}" ]]; then
+            echo "[ERROR] Duplicate port specified: '$p'" >&2
+            exit 1
+        fi
+        SEEN_PORTS[$p]=1
+        PORTS+=("$p")
+        if (( p == 123 )); then
+            echo "[INFO] Note: UDP/123 is the standard NTP port and may be rate-limited by some ISPs." >&2
+        fi
+    done
+    if [[ "${#PORTS[@]}" -eq 0 ]]; then
+        echo "[ERROR] No valid ports specified." >&2
+        exit 1
+    fi
 fi
 
 echo "=== [1/6] Installing Debian 13 build & runtime dependencies ==="
@@ -117,8 +145,8 @@ apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
     build-essential pkg-config libssl-dev libsodium-dev libjson-c-dev iproute2 curl ca-certificates
 
-# Check for port conflicts before compiling/starting (e.g. chronyd/ntpd on port 123)
-if command -v ss >/dev/null 2>&1; then
+# Check for port conflicts before compiling/starting
+if command -v ss >/dev/null 2>&1 && [[ "${#PORTS[@]}" -gt 0 ]]; then
     for p in "${PORTS[@]}"; do
         if ss -tulnp | grep -Ev 'ss2022-server' | grep -Eq "[:.]${p}[[:space:]]"; then
             echo "[WARN] Port ${p} is currently in use by another process:" >&2
@@ -128,13 +156,17 @@ if command -v ss >/dev/null 2>&1; then
     done
 fi
 
-echo "=== [2/6] Compiling & testing ss2022-server ==="
+echo "=== [2/6] Compiling (hardened -O3) & testing ss2022-server ==="
 cd "$ROOT_DIR"
 make clean && make all
 make test
+if [[ -x /usr/local/bin/ss2022-server ]]; then
+    cp -a /usr/local/bin/ss2022-server /usr/local/bin/ss2022-server.bak
+    echo "[INFO] Backed up previous binary to /usr/local/bin/ss2022-server.bak"
+fi
 make install
 
-echo "=== [3/6] Creating system user '${SS_USER}' & generating /etc/ss2022/server.json ==="
+echo "=== [3/6] Creating system user '${SS_USER}' & configuring ${CFG_PATH} ==="
 if ! id -u "${SS_USER}" >/dev/null 2>&1; then
     useradd --system --no-create-home --shell /usr/sbin/nologin "${SS_USER}"
 fi
@@ -150,12 +182,11 @@ else
 fi
 
 install -d -m 0750 -o root -g "${SS_USER}" /etc/ss2022
-CFG_PATH="/etc/ss2022/server.json"
 
 if [[ -f "$CFG_PATH" && "$FORCE_CFG" -eq 0 ]]; then
     chown root:"${SS_USER}" "$CFG_PATH"
     chmod 0640 "$CFG_PATH"
-    echo "[INFO] Existing $CFG_PATH found; kept config and ensured root:${SS_USER} permissions (pass --force to regenerate)."
+    echo "[INFO] Preserved existing $CFG_PATH (root:${SS_USER}, mode 0640)."
 else
     if [[ -f "$CFG_PATH" ]]; then
         BACKUP="${CFG_PATH}.bak.$(date +%Y%m%d%H%M%S)"
@@ -223,14 +254,17 @@ EOF
 fi
 
 if [[ "$APPLY_BBR" -eq 1 ]]; then
-    echo "=== [4/6] Loading BBR & applying 32 MiB dual-stack sysctl tuning ==="
+    echo "=== [4/6] Loading BBR & applying 16 MiB dual-stack sysctl tuning ==="
     modprobe tcp_bbr 2>/dev/null || true
     SYSCTL_DEST="/etc/sysctl.d/99-ss2022-bbr.conf"
     install -m 0644 "$ROOT_DIR/deploy/sysctl-bbr.conf" "$SYSCTL_DEST"
-    if [[ "$HAS_IPV6" == "true" ]]; then
+    if [[ "$HAS_IPV6" == "true" ]] && ! grep -q '^net\.ipv6\.bindv6only' "$SYSCTL_DEST"; then
         echo "net.ipv6.bindv6only = 0" >> "$SYSCTL_DEST"
     fi
     sysctl -p "$SYSCTL_DEST" >/dev/null 2>&1 || sysctl --system >/dev/null 2>&1 || true
+    if systemctl is-active --quiet tuned 2>/dev/null; then
+        echo "[INFO] tuned.service is active; verify it does not override /etc/sysctl.d/99-ss2022-bbr.conf."
+    fi
 else
     echo "=== [4/6] Skipping BBR sysctl tuning (--no-bbr) ==="
 fi
@@ -242,7 +276,7 @@ systemctl daemon-reload
 systemctl enable ss2022-server
 systemctl restart ss2022-server
 
-if [[ "$APPLY_FW" -eq 1 ]]; then
+if [[ "$APPLY_FW" -eq 1 && "${#PORTS[@]}" -gt 0 ]]; then
     echo "=== [6/6] Configuring firewall (TCP + UDP) ==="
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
         for p in "${PORTS[@]}"; do
@@ -260,7 +294,7 @@ if [[ "$APPLY_FW" -eq 1 ]]; then
         echo "[INFO] No active ufw/nftables 'inet filter' table detected; make sure your VPS cloud firewall allows TCP+UDP: ${PORTS[*]}"
     fi
 else
-    echo "=== [6/6] Skipping firewall setup (--no-firewall) ==="
+    echo "=== [6/6] Skipping firewall setup ==="
 fi
 
 sleep 1
@@ -268,6 +302,18 @@ echo ""
 echo "============================================================"
 systemctl is-active --quiet ss2022-server && echo "[OK] ss2022-server is RUNNING" || echo "[WARN] ss2022-server is not active; check: journalctl -u ss2022-server -n 30"
 echo "Congestion / Qdisc : $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '?') / $(sysctl -n net.core.default_qdisc 2>/dev/null || echo '?')"
+echo "TCP Fast Open      : $(sysctl -n net.ipv4.tcp_fastopen 2>/dev/null || echo '?') (3 = client+server)"
+if command -v timedatectl >/dev/null 2>&1; then
+    echo "Clock Synced (NTP) : $(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo '?')"
+fi
+if command -v readelf >/dev/null 2>&1; then
+    HARDEN=""
+    readelf -d /usr/local/bin/ss2022-server 2>/dev/null | grep -q BIND_NOW && HARDEN+="Full-RELRO "
+    readelf -h /usr/local/bin/ss2022-server 2>/dev/null | grep -q "DYN" && HARDEN+="PIE "
+    readelf --dyn-syms /usr/local/bin/ss2022-server 2>/dev/null | grep -q "__stack_chk_fail" && HARDEN+="Canary "
+    readelf --dyn-syms /usr/local/bin/ss2022-server 2>/dev/null | grep -q "_chk@" && HARDEN+="FORTIFY"
+    echo "Binary Hardening   : ${HARDEN:-unknown}"
+fi
 echo "============================================================"
 
 if command -v ss >/dev/null 2>&1; then
@@ -306,3 +352,4 @@ echo "Useful commands:"
 echo "  systemctl status ss2022-server"
 echo "  journalctl -u ss2022-server -f"
 echo "  ss2022-server uri -c $CFG_PATH -H YOUR_SERVER_IP"
+echo "  sudo bash scripts/install-debian13.sh --upgrade"

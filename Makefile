@@ -5,8 +5,10 @@ CFLAGS  := -std=c11 -O3 -Wall -Wextra -Werror=implicit-function-declaration -MMD
            -Iinclude -Isrc -Ithird_party/blake3
 
 ifeq ($(UNAME_S),Linux)
-    CFLAGS  += -D_GNU_SOURCE $(shell pkg-config --cflags openssl libsodium json-c 2>/dev/null)
-    LDFLAGS := $(shell pkg-config --libs openssl libsodium json-c 2>/dev/null || echo "-lcrypto -lsodium -ljson-c") -lpthread -lm
+    HARDEN_CFLAGS  := -fstack-protector-strong -D_FORTIFY_SOURCE=3 -fPIE
+    HARDEN_LDFLAGS := -pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack
+    CFLAGS  += -D_GNU_SOURCE $(HARDEN_CFLAGS) $(shell pkg-config --cflags openssl libsodium json-c 2>/dev/null)
+    LDFLAGS := $(HARDEN_LDFLAGS) $(shell pkg-config --libs openssl libsodium json-c 2>/dev/null || echo "-lcrypto -lsodium -ljson-c") -lpthread -lm
 else ifeq ($(UNAME_S),Darwin)
     CFLAGS  += -I/opt/homebrew/opt/openssl/include \
                -I/opt/homebrew/opt/libsodium/include \

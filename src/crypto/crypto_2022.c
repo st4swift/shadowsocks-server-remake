@@ -1,11 +1,56 @@
 #include "crypto/crypto_2022.h"
 #include "blake3.h"
 
+#include <openssl/opensslv.h>
+#include <pthread.h>
 #include <sodium.h>
 #include <string.h>
 
+#if defined(OPENSSL_VERSION_MAJOR) && OPENSSL_VERSION_MAJOR >= 3
+static EVP_CIPHER *g_evp_aes128_gcm = NULL;
+static EVP_CIPHER *g_evp_aes256_gcm = NULL;
+static EVP_CIPHER *g_evp_aes128_ecb = NULL;
+static EVP_CIPHER *g_evp_aes256_ecb = NULL;
+static pthread_once_t g_cipher_fetch_once = PTHREAD_ONCE_INIT;
+
+static void fetch_openssl3_ciphers(void) {
+    g_evp_aes128_gcm = EVP_CIPHER_fetch(NULL, "AES-128-GCM", NULL);
+    g_evp_aes256_gcm = EVP_CIPHER_fetch(NULL, "AES-256-GCM", NULL);
+    g_evp_aes128_ecb = EVP_CIPHER_fetch(NULL, "AES-128-ECB", NULL);
+    g_evp_aes256_ecb = EVP_CIPHER_fetch(NULL, "AES-256-ECB", NULL);
+}
+
+static const EVP_CIPHER *get_aes_gcm_cipher(size_t key_len) {
+    pthread_once(&g_cipher_fetch_once, fetch_openssl3_ciphers);
+    if (key_len == 16) return g_evp_aes128_gcm ? g_evp_aes128_gcm : EVP_aes_128_gcm();
+    if (key_len == 32) return g_evp_aes256_gcm ? g_evp_aes256_gcm : EVP_aes_256_gcm();
+    return NULL;
+}
+
+static const EVP_CIPHER *get_aes_ecb_cipher(size_t key_len) {
+    pthread_once(&g_cipher_fetch_once, fetch_openssl3_ciphers);
+    if (key_len == 16) return g_evp_aes128_ecb ? g_evp_aes128_ecb : EVP_aes_128_ecb();
+    if (key_len == 32) return g_evp_aes256_ecb ? g_evp_aes256_ecb : EVP_aes_256_ecb();
+    return NULL;
+}
+#else
+static const EVP_CIPHER *get_aes_gcm_cipher(size_t key_len) {
+    return (key_len == 16) ? EVP_aes_128_gcm() :
+           (key_len == 32) ? EVP_aes_256_gcm() : NULL;
+}
+
+static const EVP_CIPHER *get_aes_ecb_cipher(size_t key_len) {
+    return (key_len == 16) ? EVP_aes_128_ecb() :
+           (key_len == 32) ? EVP_aes_256_ecb() : NULL;
+}
+#endif
+
 int ss_crypto_global_init(void) {
-    return (sodium_init() < 0) ? -1 : 0;
+    if (sodium_init() < 0) return -1;
+#if defined(OPENSSL_VERSION_MAJOR) && OPENSSL_VERSION_MAJOR >= 3
+    pthread_once(&g_cipher_fetch_once, fetch_openssl3_ciphers);
+#endif
+    return 0;
 }
 
 void ss_crypto_random_bytes(void *buf, size_t len) {
@@ -62,8 +107,7 @@ static EVP_CIPHER_CTX *get_tls_evp_ctx(EVP_CIPHER_CTX **slot) {
 }
 
 int ss2022_aes_ecb_encrypt_block(const uint8_t *key, size_t key_len, const uint8_t in[16], uint8_t out[16]) {
-    const EVP_CIPHER *cipher = (key_len == 16) ? EVP_aes_128_ecb() :
-                               (key_len == 32) ? EVP_aes_256_ecb() : NULL;
+    const EVP_CIPHER *cipher = get_aes_ecb_cipher(key_len);
     if (!cipher) return -1;
     static _Thread_local EVP_CIPHER_CTX *tls_ecb_enc = NULL;
     EVP_CIPHER_CTX *ctx = get_tls_evp_ctx(&tls_ecb_enc);
@@ -77,8 +121,7 @@ int ss2022_aes_ecb_encrypt_block(const uint8_t *key, size_t key_len, const uint8
 }
 
 int ss2022_aes_ecb_decrypt_block(const uint8_t *key, size_t key_len, const uint8_t in[16], uint8_t out[16]) {
-    const EVP_CIPHER *cipher = (key_len == 16) ? EVP_aes_128_ecb() :
-                               (key_len == 32) ? EVP_aes_256_ecb() : NULL;
+    const EVP_CIPHER *cipher = get_aes_ecb_cipher(key_len);
     if (!cipher) return -1;
     static _Thread_local EVP_CIPHER_CTX *tls_ecb_dec = NULL;
     EVP_CIPHER_CTX *ctx = get_tls_evp_ctx(&tls_ecb_dec);
@@ -92,8 +135,7 @@ int ss2022_aes_ecb_decrypt_block(const uint8_t *key, size_t key_len, const uint8
 }
 
 EVP_CIPHER_CTX *ss2022_aes_ecb_ctx_new(const uint8_t *key, size_t key_len, bool is_encrypt) {
-    const EVP_CIPHER *cipher = (key_len == 16) ? EVP_aes_128_ecb() :
-                               (key_len == 32) ? EVP_aes_256_ecb() : NULL;
+    const EVP_CIPHER *cipher = get_aes_ecb_cipher(key_len);
     if (!cipher || !key) return NULL;
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     if (!ctx) return NULL;
@@ -147,11 +189,10 @@ int ss2022_resolve_tcp_psk(const ss_srv_config_t *cfg,
     size_t expected_len = (cfg->psk_count > 1) ? ((cfg->psk_count - 1) * 16) : 0;
     if (eih_len != expected_len) return -1;
     for (size_t i = 0; i + 1 < cfg->psk_count; i++) {
-        uint8_t id_subkey[32], expected_hash[16], actual_hash[16];
+        uint8_t id_subkey[32], actual_hash[16];
         ss2022_derive_identity_subkey(cfg->psks[i], cfg->key_len, req_salt, cfg->salt_len, id_subkey);
-        blake3_hash_oneshot(cfg->psks[i + 1], cfg->key_len, expected_hash, 16);
         int ok = (ss2022_aes_ecb_decrypt_block(id_subkey, cfg->key_len, eih_bytes + i * 16, actual_hash) == 0 &&
-                  sodium_memcmp(expected_hash, actual_hash, 16) == 0);
+                  sodium_memcmp(cfg->psk_hashes[i + 1], actual_hash, 16) == 0);
         sodium_memzero(id_subkey, sizeof(id_subkey));
         if (!ok) return -1;
     }
@@ -188,13 +229,12 @@ int ss2022_resolve_udp_psk(const ss_srv_config_t *cfg,
     size_t expected_len = (cfg->psk_count > 1) ? ((cfg->psk_count - 1) * 16) : 0;
     if (eih_len != expected_len) return -1;
     for (size_t i = 0; i + 1 < cfg->psk_count; i++) {
-        uint8_t expected_hash[16], plain[16];
-        blake3_hash_oneshot(cfg->psks[i + 1], cfg->key_len, expected_hash, 16);
+        uint8_t plain[16];
         if (ss2022_aes_ecb_decrypt_block(cfg->psks[i], cfg->key_len, eih_bytes + i * 16, plain) != 0) {
             return -1;
         }
         for (size_t b = 0; b < 16; b++) plain[b] ^= sep_hdr_plain[b];
-        if (sodium_memcmp(expected_hash, plain, 16) != 0) return -1;
+        if (sodium_memcmp(cfg->psk_hashes[i + 1], plain, 16) != 0) return -1;
     }
     memcpy(out_upsk, cfg->psks[cfg->psk_count - 1], cfg->key_len);
     return 0;
@@ -211,9 +251,9 @@ int ss_aead_ctx_init(ss_aead_ctx_t *ctx, ss_cipher_type_t cipher,
 
     if (cipher == SS_CIPHER_2022_BLAKE3_AES_128_GCM ||
         cipher == SS_CIPHER_2022_BLAKE3_AES_256_GCM) {
-        const EVP_CIPHER *evp_cipher = (cipher == SS_CIPHER_2022_BLAKE3_AES_128_GCM)
-                                           ? EVP_aes_128_gcm()
-                                           : EVP_aes_256_gcm();
+        const EVP_CIPHER *evp_cipher = get_aes_gcm_cipher(
+            (cipher == SS_CIPHER_2022_BLAKE3_AES_128_GCM) ? 16 : 32);
+        if (!evp_cipher) return -1;
         ctx->evp = EVP_CIPHER_CTX_new();
         if (!ctx->evp) return -1;
         int ok = is_encrypt
@@ -354,8 +394,9 @@ int ss_aead_oneshot_encrypt(ss_cipher_type_t cipher, const uint8_t *key, size_t 
                                                          plaintext, plain_len, NULL, 0, NULL, nonce, key);
     }
     if (nonce_len != SS2022_AEAD_NONCE_LEN) return -1;
-    const EVP_CIPHER *evp_cipher = (cipher == SS_CIPHER_2022_BLAKE3_AES_128_GCM) ? EVP_aes_128_gcm() :
-                                   (cipher == SS_CIPHER_2022_BLAKE3_AES_256_GCM) ? EVP_aes_256_gcm() : NULL;
+    const EVP_CIPHER *evp_cipher = get_aes_gcm_cipher(
+        (cipher == SS_CIPHER_2022_BLAKE3_AES_128_GCM) ? 16 :
+        (cipher == SS_CIPHER_2022_BLAKE3_AES_256_GCM) ? 32 : 0);
     if (!evp_cipher) return -1;
     static _Thread_local EVP_CIPHER_CTX *tls_gcm_enc = NULL;
     EVP_CIPHER_CTX *evp = get_tls_evp_ctx(&tls_gcm_enc);
@@ -383,8 +424,9 @@ int ss_aead_oneshot_decrypt(ss_cipher_type_t cipher, const uint8_t *key, size_t 
                                                          NULL, 0, nonce, key);
     }
     if (nonce_len != SS2022_AEAD_NONCE_LEN) return -1;
-    const EVP_CIPHER *evp_cipher = (cipher == SS_CIPHER_2022_BLAKE3_AES_128_GCM) ? EVP_aes_128_gcm() :
-                                   (cipher == SS_CIPHER_2022_BLAKE3_AES_256_GCM) ? EVP_aes_256_gcm() : NULL;
+    const EVP_CIPHER *evp_cipher = get_aes_gcm_cipher(
+        (cipher == SS_CIPHER_2022_BLAKE3_AES_128_GCM) ? 16 :
+        (cipher == SS_CIPHER_2022_BLAKE3_AES_256_GCM) ? 32 : 0);
     if (!evp_cipher) return -1;
     size_t plain_len = cipher_and_tag_len - SS2022_AEAD_TAG_LEN;
     uint8_t tag_copy[SS2022_AEAD_TAG_LEN];
@@ -464,6 +506,8 @@ bool ss_salt_filter_check_and_insert(ss_salt_filter_t *f, const uint8_t *salt, s
     size_t start = (size_t)(h & mask);
     size_t free_idx = SIZE_MAX;
 
+    /* Always scan the entire 16-slot probe window so an expired earlier slot
+     * cannot hide a live duplicate salt further along the probe chain. */
     for (size_t probe = 0; probe < 16; probe++) {
         size_t idx = (start + probe) & mask;
         ss_salt_slot_t *slot = &f->slots[idx];
@@ -479,7 +523,6 @@ bool ss_salt_filter_check_and_insert(ss_salt_filter_t *f, const uint8_t *salt, s
             }
         } else if (free_idx == SIZE_MAX) {
             free_idx = idx;
-            break;
         }
     }
 
