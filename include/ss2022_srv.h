@@ -10,7 +10,7 @@
 #include <sys/types.h>
 #include <time.h>
 
-#define SS2022_SRV_VERSION         "1.0.0"
+#define SS2022_SRV_VERSION         "1.1.0"
 #define SS2022_MAX_DOMAIN_LEN      255
 #define SS2022_MAX_PSK_CHAIN       8
 #define SS2022_MAX_USERS           64

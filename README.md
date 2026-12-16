@@ -23,6 +23,9 @@ A lightweight, high-performance, native C11 **Shadowsocks 2022 (SIP022 + SIP023)
   - `±30s` timestamp validation and 2048-packet UDP sliding-window anti-replay (enforced **before** client address migration to prevent spoofed-replay session hijacking)
   - **Comprehensive SSRF protection** (`block_private: true` by default) blocking loopback, RFC1918, `0.0.0.0/8`, `100.64.0.0/10` (CGNAT), `192.0.0.0/24`, `198.18.0.0/15`, link-local, multicast/reserved, IPv6 ULA/multicast, and IPv4-mapped/NAT64 (`64:ff9b::/96`) private targets, plus NUL-byte domain rejection and strict `1..65535` port validation
 
+- **Production Debian 13 VPS Hardening & Tuning Built-In (`v1.1.0`)**:
+  - **One-click VPS optimization** in `scripts/install-debian13.sh`: BBR + 16 MiB socket buffers (balanced for 2 GiB VPS), collision-free `ip_local_port_range=10240 60000` + automatic `ip_local_reserved_ports`, persistent NIC `fq flow_limit=1000` (eliminates single-flow QUIC/UDP tail drops), deep systemd sandbox (`systemd-analyze security` **`4.9 OK`**, auto-dropping `CAP_NET_BIND_SERVICE` for ports `≥ 1024`), kernel security sysctl (`kptr_restrict`, `yama.ptrace_scope`, `send_redirects=0`, `tcp_rfc1337`), anti-lockout post-quantum Ed25519 SSH hardening, UFW auto-enable with SSH rate-limiting, `journald` 100M cap, `unattended-upgrades` (no auto-reboot + unused kernel/dep cleanup), `tuned.service` cleanup, and optional persistent `--dns`
+
 ## Quick Start on Debian 13 (Trixie)
 
 ### One-Click Packaging & Installation (Recommended)
@@ -31,20 +34,37 @@ On your Mac (or Linux), package a clean release tarball:
 
 ```bash
 make package
-# Creates dist/ss2022-server-1.0.0.tar.gz
-scp ./dist/ss2022-server-1.0.0.tar.gz root@YOUR_SERVER_IP:/tmp/
+# Creates dist/ss2022-server-1.1.0.tar.gz
+scp dist/ss2022-server-1.1.0.tar.gz root@YOUR_SERVER_IP:/tmp/
 ```
 
-On Debian 13, unpack and run the one-click installer (checks port conflicts via `ss -tulnp`, installs dependencies, builds with hardened `-O3`, tests, backs up any previous binary, creates dedicated `ss2022` user, auto-detects IPv6 & public NAT IP via `api.ipify.org`, generates multi-port keys, loads `tcp_bbr` + 16 MiB `sysctl` + hardened `systemd`, opens `ufw`/`nftables` ports, verifies ELF hardening & NTP sync, and prints `ss://` URIs):
+On Debian 13, unpack and run the one-click installer (high ports such as `60123,60234` are recommended to avoid privileged-port capabilities and well-known port throttling):
 
 ```bash
-tar -xzf /tmp/ss2022-server-1.0.0.tar.gz -C /tmp
-cd /tmp/ss2022-server-1.0.0
-sudo bash scripts/install-debian13.sh --ports 8388,8443,9000
+tar -xzf /tmp/ss2022-server-1.1.0.tar.gz -C /tmp
+cd /tmp/ss2022-server-1.1.0
+sudo bash scripts/install-debian13.sh --ports 60123,60234
 
-# In-place upgrade on an existing server (preserves /etc/ss2022/server.json untouched):
+# Optional: also pin fastest upstream DNS for your VPS region (persisted across reboots):
+sudo bash scripts/install-debian13.sh --ports 60123,60234 --dns 8.8.8.8,1.1.1.1
+
+# Skip host-level VPS tuning (only install ss2022-server + BBR/fq + firewall):
+sudo bash scripts/install-debian13.sh --ports 60123,60234 --no-vps-tune
+
+# In-place upgrade on an existing server (preserves /etc/ss2022/server.json, SSH & UFW untouched):
 sudo bash scripts/install-debian13.sh --upgrade
 ```
+
+#### What `scripts/install-debian13.sh` Configures Automatically
+
+| Layer | Configuration Applied by Default | Opt-Out / Override Flag |
+| :--- | :--- | :--- |
+| **Build & Service** | Hardened `-O3` build (`PIE`/`NX`/`Full RELRO`/`Canary`/`FORTIFY_SOURCE=3`), `make test`, dedicated `ss2022` user, `0640` config, deep systemd sandbox (drops `CAP_NET_BIND_SERVICE` when all ports `≥ 1024`) | `--upgrade`, `--force` |
+| **Network & QUIC** | `tcp_bbr` + `fq`, 16 MiB buffers, `tcp_fastopen=3`, `ip_local_port_range=10240 60000`, auto `ip_local_reserved_ports`, persistent `ss2022-fq-tuning.service` (`fq flow_limit=1000` on auto-detected egress NIC) | `--no-bbr`, `--fq-flow-limit <N>` |
+| **Firewall (UFW)** | Auto-installs/enables UFW (`deny incoming`), auto-detects SSH port(s) and applies `ufw limit`, opens annotated TCP+UDP ss2022 ports | `--no-firewall` |
+| **SSH Hardening** | Installs `00-hardening.conf` (PQ KEX `mlkem768x25519-sha256,sntrup761x25519-sha512`, `aes256-gcm`, `ssh-ed25519`-only, `PasswordAuthentication no`, `LoginGraceTime 30`, `MaxAuthTries 3`). **Anti-lockout guard**: skips password/Ed25519 lock if no `ssh-ed25519` key is found in `authorized_keys`, and auto-rolls back if `sshd -t` fails | `--no-ssh-harden`, `--no-vps-tune` |
+| **VPS Hygiene** | `99-security-hardening.conf` (`kptr_restrict=1`, `yama.ptrace_scope=1`, `send_redirects=0`, `tcp_rfc1337=1`), `journald` 100M cap, `unattended-upgrades` (security patches, no auto-reboot, auto-clean old kernels/deps), disables redundant `tuned.service` | `--no-vps-tune` |
+| **Upstream DNS** | Left untouched by default to respect regional VPS topology | `--dns 8.8.8.8,1.1.1.1` |
 
 You can also build a native `.deb` package on Debian 13 with `make deb` (outputs `dist/ss2022-server_<version>_<arch>.deb`).
 
@@ -174,32 +194,42 @@ View live logs:
 sudo journalctl -u ss2022-server -f
 ```
 
-### 2. Enable TCP BBR, Low-Latency Streaming & 16 MiB UDP/TCP Buffers
+### 2. Enable TCP BBR, `fq flow_limit`, Kernel Hardening & 16 MiB Buffers
 
-`deploy/sysctl-bbr.conf` enables `fq` + `bbr`, **16 MiB** TCP/UDP socket buffer ceilings (`rmem_max`/`wmem_max=16777216`, `rmem_default`/`wmem_default=262144` — tuned for 2 GiB VPSes so high-BDP bursts do not exhaust default `tcp_mem`; on 4+ GiB RAM hosts you can raise the ceiling to `33554432`), and low-latency high-concurrency tuning (`tcp_fastopen=3`, `tcp_slow_start_after_idle=0`, `tcp_notsent_lowat=16384`, `tcp_window_scaling/timestamps/sack/tw_reuse=1`, `tcp_fin_timeout=15`, `somaxconn=8192`, `netdev_max_backlog=16384`, `tcp_max_syn_backlog=8192`, expanded `ip_local_port_range`):
+`deploy/sysctl-bbr.conf` enables `fq` + `bbr`, **16 MiB** TCP/UDP socket buffer ceilings (`rmem_max`/`wmem_max=16777216`, `rmem_default`/`wmem_default=262144` — tuned for 2 GiB VPSes so high-BDP bursts do not exhaust default `tcp_mem`; on 4+ GiB RAM hosts you can raise the ceiling to `33554432`), low-latency high-concurrency tuning (`tcp_fastopen=3`, `tcp_slow_start_after_idle=0`, `tcp_notsent_lowat=16384`, `tcp_window_scaling/timestamps/sack/tw_reuse=1`, `tcp_fin_timeout=15`, `somaxconn=8192`, `netdev_max_backlog=16384`, `tcp_max_syn_backlog=8192`), and a collision-free ephemeral port ceiling (`ip_local_port_range=10240 60000`).
+
+Pair it with `deploy/ss2022-fq-tuning.service` (raises `fq flow_limit` from default `100p` to `1000p` on the primary egress NIC so high-throughput QUIC/UDP traffic experiences zero qdisc flow-limit drops) and `deploy/sysctl-security-hardening.conf`:
 
 ```bash
 sudo modprobe tcp_bbr 2>/dev/null || true
 sudo cp deploy/sysctl-bbr.conf /etc/sysctl.d/99-ss2022-bbr.conf
+sudo cp deploy/sysctl-security-hardening.conf /etc/sysctl.d/99-security-hardening.conf
 sudo sysctl --system
+
+sudo install -D -m 0755 deploy/tune-fq-flow-limit.sh /usr/local/sbin/tune-fq-flow-limit.sh
+sudo cp deploy/ss2022-fq-tuning.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now ss2022-fq-tuning.service
 ```
 
-> **Debian 13 OS checklist**: Ensure NTP clock sync is active (`timedatectl status` -> `System clock synchronized: yes`, required by SIP022 `±30s` timestamp checks) and use a fast local DNS resolver (e.g. `1.1.1.1` / `8.8.8.8`).
+> **Debian 13 OS checklist**: Ensure NTP clock sync is active (`timedatectl status` -> `System clock synchronized: yes`, required by SIP022 `±30s` timestamp checks), verify `systemd-analyze security ss2022-server.service` (`4.9 OK` when all ports `≥ 1024`), and use a low-latency DNS resolver for your VPS region (e.g. `--dns 8.8.8.8,1.1.1.1`).
 
 ### 3. Open Both TCP and UDP Ports in Firewall
 
-Using `ufw`:
+Using `ufw` (rate-limit SSH first, then open your ss2022 ports with comments):
 
 ```bash
-sudo ufw allow 8388/tcp
-sudo ufw allow 8388/udp
+sudo ufw limit 22/tcp comment 'SSH rate-limit'
+sudo ufw allow 60123/tcp comment 'ss2022-60123'
+sudo ufw allow 60123/udp comment 'ss2022-60123'
+sudo ufw enable
 ```
 
 Or using `nftables` (Debian 13 default):
 
 ```bash
-sudo nft add rule inet filter input tcp dport 8388 accept
-sudo nft add rule inet filter input udp dport 8388 accept
+sudo nft add rule inet filter input tcp dport 60123 accept
+sudo nft add rule inet filter input udp dport 60123 accept
 ```
 
 ## CLI Reference
@@ -255,15 +285,21 @@ shadowsocks-server-remake/
 │   ├── server.example.json         # Single-port example configuration
 │   └── server.multiport.example.json # Multi-port (servers[]) example configuration
 ├── deploy/
-│   ├── ss2022-server.service       # Hardened systemd unit (dedicated ss2022 user, single/multi-port)
-│   ├── ss2022-server@.service      # Optional systemd template unit for per-config processes
-│   └── sysctl-bbr.conf             # BBR + 16 MiB buffers (2 GiB VPS balanced) + low-latency streaming sysctl profile
+│   ├── ss2022-server.service            # Deeply sandboxed systemd unit (zero capabilities for ports >= 1024)
+│   ├── ss2022-server@.service           # Sandboxed systemd template unit for per-config instances
+│   ├── ss2022-fq-tuning.service         # Oneshot boot unit for persistent NIC fq flow_limit=1000 tuning
+│   ├── tune-fq-flow-limit.sh            # Auto-detect egress NIC & tune mq/fq flow_limit for UDP/QUIC
+│   ├── sysctl-bbr.conf                  # BBR + 16 MiB buffers + collision-free ephemeral port range
+│   ├── sysctl-security-hardening.conf   # Lightweight kernel & TCP hardening (kptr, yama, rfc1337)
+│   ├── sshd-hardening.conf              # Post-quantum KEX + Ed25519-only + LoginGraceTime 30 SSH template
+│   ├── journald-size-limit.conf         # systemd-journald 100M / 1month disk cap
+│   └── unattended-upgrades-local        # Automatic security patches (no auto-reboot, clean old kernels/deps)
 ├── deploy-ss-rust/
-│   ├── deploy-ss-rust.sh           # Reference one-click shadowsocks-rust script for Debian 13
-│   └── README.rust.md              # Shadowsocks-Rust deployment guide (Chinese)
+│   ├── deploy-ss-rust.sh                # Reference one-click shadowsocks-rust script for Debian 13
+│   └── README.rust.md                   # Shadowsocks-Rust deployment guide (Chinese)
 ├── scripts/
-│   ├── install-debian13.sh         # One-click Debian 13 build/install/multi-port/firewall script
-│   └── package.sh                  # Portable .tar.gz and Debian .deb packager
+│   ├── install-debian13.sh              # One-click Debian 13 installer, VPS hardener, fq tuner & --upgrade script
+│   └── package.sh                       # Portable .tar.gz and Debian .deb packager
 └── tests/test_server.c             # Unit + loopback E2E TCP/UDP/Replay test suite
 ```
 

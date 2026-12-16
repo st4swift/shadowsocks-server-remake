@@ -1,0 +1,12 @@
+[Unit]
+Description=Tune fq qdisc flow_limit on primary egress NIC for high-throughput UDP/QUIC
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tune-fq-flow-limit.sh auto 1000
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

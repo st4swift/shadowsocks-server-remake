@@ -1,0 +1,5 @@
+// Automatic security upgrades without unexpected reboots; keep /boot & root disk clean.
+// Install: sudo cp deploy/unattended-upgrades-local /etc/apt/apt.conf.d/51unattended-upgrades-local
+Unattended-Upgrade::Automatic-Reboot "false";
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+Unattended-Upgrade::Remove-Unused-Dependencies "true";

@@ -23,6 +23,9 @@
   - `±30s` 时间戳校验与 2048 包 UDP 滑动窗口防重放（**先校验重放再迁移客户端地址**，杜绝伪造重放劫持会话）
   - **全覆盖 SSRF 防护**（默认 `block_private: true`），阻止访问本机回环、RFC1918、`0.0.0.0/8`、`100.64.0.0/10`（CGNAT）、`192.0.0.0/24`、`198.18.0.0/15`、链路本地、组播/保留地址、IPv6 ULA/组播及 IPv4 映射/NAT64（`64:ff9b::/96`）内网目标，同时拒绝含 `\0` 的畸形域名并严格校验 `1..65535` 端口范围
 
+- **内置 Debian 13 生产级 VPS 运行环境打磨（`v1.1.0`）**：
+  - `scripts/install-debian13.sh` 一键集成全套实战调优：BBR + 16 MiB 缓冲（2 GiB VPS 平衡版）、防碰撞 `ip_local_port_range=10240 60000` + 自动写入 `ip_local_reserved_ports`、出口网卡 `fq flow_limit=1000` 持久化（根治高流量 UDP/QUIC 单流尾丢包）、深度 systemd 沙箱（端口 `≥ 1024` 自动剥离 `CAP_NET_BIND_SERVICE`，`systemd-analyze security` 达 **`4.9 OK`**）、内核安全加固 sysctl（`kptr_restrict`/`yama.ptrace_scope`/`send_redirects=0`/`tcp_rfc1337`）、**防锁死**后量子 Ed25519 SSH 加固、UFW 自动启用 + SSH 限速 + 带注释放行、`journald` 100M 上限、`unattended-upgrades`（不自动重启 + 自动清理旧内核与无用依赖）、停用冗余 `tuned.service`，以及可选 `--dns` 持久化
+
 ## Debian 13 (Trixie) 快速上手
 
 ### 一键打包与安装（推荐）
@@ -31,20 +34,37 @@
 
 ```bash
 make package
-# 生成 dist/ss2022-server-1.0.0.tar.gz
-scp ./dist/ss2022-server-1.0.0.tar.gz root@你的服务器IP:/tmp/
+# 生成 dist/ss2022-server-1.1.0.tar.gz
+scp dist/ss2022-server-1.1.0.tar.gz root@你的服务器IP:/tmp/
 ```
 
-登录 Debian 13 解压并运行一键安装脚本（自动通过 `ss -tulnp` 检测端口占用、装依赖、安全加固 `-O3` 编译测试、备份旧二进制、创建专用 `ss2022` 系统用户、自动检测 IPv6 与 `api.ipify.org` 公网 NAT IP、生成多端口密钥与 `server.json`、加载 `tcp_bbr` + 16 MiB `sysctl` + 沙箱加固 `systemd`、放行 `ufw`/`nftables` 防火墙端口、校验 ELF 加固与 NTP 同步，并打印所有 `ss://` 导入链接）：
+登录 Debian 13 解压并运行一键安装脚本（推荐使用 `60123,60234` 等高位端口，既可避免知名端口限速，又可自动剥离 `CAP_NET_BIND_SERVICE` 特权能力）：
 
 ```bash
-tar -xzf /tmp/ss2022-server-1.0.0.tar.gz -C /tmp
-cd /tmp/ss2022-server-1.0.0
-sudo bash scripts/install-debian13.sh --ports 8388,8443,9000
+tar -xzf /tmp/ss2022-server-1.1.0.tar.gz -C /tmp
+cd /tmp/ss2022-server-1.1.0
+sudo bash scripts/install-debian13.sh --ports 60123,60234
 
-# 已有服务器原地平滑升级（完整保留 /etc/ss2022/server.json 不动）：
+# 可选：同时指定并持久化适合所在机房的最优上游 DNS：
+sudo bash scripts/install-debian13.sh --ports 60123,60234 --dns 8.8.8.8,1.1.1.1
+
+# 跳过宿主机 VPS 加固（仅安装 ss2022-server + BBR/fq + 防火墙）：
+sudo bash scripts/install-debian13.sh --ports 60123,60234 --no-vps-tune
+
+# 已有服务器原地平滑升级（完整保留 /etc/ss2022/server.json 及现有 SSH/UFW 设置）：
 sudo bash scripts/install-debian13.sh --upgrade
 ```
+
+#### `scripts/install-debian13.sh` 默认一键完成项
+
+| 维度 | 默认自动配置内容 | 跳过 / 自定义参数 |
+| :--- | :--- | :--- |
+| **编译与服务沙箱** | `-O3` 全套 ELF 加固（`PIE`/`NX`/`Full RELRO`/`Canary`/`FORTIFY_SOURCE=3`）+ `make test`、专用 `ss2022` 系统用户、`0640` 权限、深度 systemd 沙箱（端口全部 `≥ 1024` 自动零特权能力） | `--upgrade`、`--force` |
+| **网络与 QUIC 队列** | `tcp_bbr` + `fq`、16 MiB 缓冲、`tcp_fastopen=3`、`ip_local_port_range=10240 60000`、自动 `ip_local_reserved_ports`、持久化 `ss2022-fq-tuning.service`（自动识别主出口网卡并设 `fq flow_limit=1000`） | `--no-bbr`、`--fq-flow-limit <N>` |
+| **防火墙（UFW）** | 自动安装并启用 UFW（默认拒绝入站）、自动识别当前 SSH 端口并设 `ufw limit` 防锁死、带注释放行所有 ss2022 TCP+UDP 端口 | `--no-firewall` |
+| **SSH 后量子加固** | 写入 `00-hardening.conf`（`mlkem768x25519-sha256,sntrup761x25519-sha512`、`aes256-gcm`、仅 `ssh-ed25519`、禁密码、`LoginGraceTime 30`、`MaxAuthTries 3`）。**内置防锁死保护**：未检测到 `ssh-ed25519` 公钥时自动跳过禁密码/Ed25519 限制；`sshd -t` 校验失败自动回滚 | `--no-ssh-harden`、`--no-vps-tune` |
+| **系统安全与运维** | `99-security-hardening.conf`（`kptr_restrict=1`/`yama.ptrace_scope=1`/`send_redirects=0`/`tcp_rfc1337=1`）、`journald` 100M/1 个月限额、`unattended-upgrades`（安全更新、不自动重启、自动清理旧内核与无用依赖）、停用冗余 `tuned.service` | `--no-vps-tune` |
+| **上游 DNS** | 默认保持宿主机原有 DNS，适配不同地区/机房 VPS | `--dns 8.8.8.8,1.1.1.1` |
 
 也可以在 Debian 13 上运行 `make deb` 生成原生 `.deb` 安装包（输出 `dist/ss2022-server_<version>_<arch>.deb`）。
 
@@ -174,32 +194,42 @@ sudo systemctl status ss2022-server
 sudo journalctl -u ss2022-server -f
 ```
 
-### 2. 开启 TCP BBR、低延迟长连接与 16 MiB UDP/TCP 缓冲区
+### 2. 开启 TCP BBR、`fq flow_limit`、内核安全加固与 16 MiB 缓冲区
 
-`deploy/sysctl-bbr.conf` 已内置 `fq` + `bbr`、**16 MiB** TCP/UDP 缓冲区上限（`rmem_max`/`wmem_max=16777216`、`rmem_default`/`wmem_default=262144`，专为 2 GiB 内存小鸡平衡避免撞穿 `tcp_mem`；4 GiB+ 内存主机可按需调至 `33554432`），以及针对 Gemini/Antigravity gRPC 长连接与多端口高并发的调优（`tcp_fastopen=3`、`tcp_slow_start_after_idle=0`、`tcp_notsent_lowat=16384`、`tcp_window_scaling/timestamps/sack/tw_reuse=1`、`tcp_fin_timeout=15`、`somaxconn=8192`、`netdev_max_backlog=16384`、`tcp_max_syn_backlog=8192`、扩大 `ip_local_port_range`）：
+`deploy/sysctl-bbr.conf` 已内置 `fq` + `bbr`、**16 MiB** TCP/UDP 缓冲区上限（`rmem_max`/`wmem_max=16777216`、`rmem_default`/`wmem_default=262144`，专为 2 GiB 内存小鸡平衡避免撞穿 `tcp_mem`；4 GiB+ 内存主机可按需调至 `33554432`）、针对 Gemini/Antigravity gRPC 长连接与多端口高并发的调优（`tcp_fastopen=3`、`tcp_slow_start_after_idle=0`、`tcp_notsent_lowat=16384`、`tcp_window_scaling/timestamps/sack/tw_reuse=1`、`tcp_fin_timeout=15`、`somaxconn=8192`、`netdev_max_backlog=16384`、`tcp_max_syn_backlog=8192`），以及防端口碰撞的临时端口范围（`ip_local_port_range=10240 60000`）。
+
+配合 `deploy/ss2022-fq-tuning.service`（将主出口网卡 `fq` 的 `flow_limit` 从默认 `100p` 提至 `1000p`，消除大流量 QUIC/UDP 突发单流尾丢包）与 `deploy/sysctl-security-hardening.conf`：
 
 ```bash
 sudo modprobe tcp_bbr 2>/dev/null || true
 sudo cp deploy/sysctl-bbr.conf /etc/sysctl.d/99-ss2022-bbr.conf
+sudo cp deploy/sysctl-security-hardening.conf /etc/sysctl.d/99-security-hardening.conf
 sudo sysctl --system
+
+sudo install -D -m 0755 deploy/tune-fq-flow-limit.sh /usr/local/sbin/tune-fq-flow-limit.sh
+sudo cp deploy/ss2022-fq-tuning.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now ss2022-fq-tuning.service
 ```
 
-> **Debian 13 系统检查建议**：确认 NTP 时间同步正常（`timedatectl status` 显示 `System clock synchronized: yes`，SIP022 强制校验 `±30s` 时间戳），并为 VPS 配置就近的高速 DNS（如 `1.1.1.1` / `8.8.8.8`）。
+> **Debian 13 系统检查建议**：确认 NTP 时间同步正常（`timedatectl status` 显示 `System clock synchronized: yes`，SIP022 强制校验 `±30s` 时间戳），可用 `systemd-analyze security ss2022-server.service` 检查沙箱评分（端口 `≥ 1024` 为 `4.9 OK`），并按机房位置配置就近高速 DNS（例如安装时传 `--dns 8.8.8.8,1.1.1.1`）。
 
 ### 3. 放行防火墙 TCP 与 UDP 端口
 
-使用 `ufw`：
+使用 `ufw`（先对 SSH 设限速，再带注释放行 ss2022 端口）：
 
 ```bash
-sudo ufw allow 8388/tcp
-sudo ufw allow 8388/udp
+sudo ufw limit 22/tcp comment 'SSH rate-limit'
+sudo ufw allow 60123/tcp comment 'ss2022-60123'
+sudo ufw allow 60123/udp comment 'ss2022-60123'
+sudo ufw enable
 ```
 
 或使用 `nftables`（Debian 13 默认）：
 
 ```bash
-sudo nft add rule inet filter input tcp dport 8388 accept
-sudo nft add rule inet filter input udp dport 8388 accept
+sudo nft add rule inet filter input tcp dport 60123 accept
+sudo nft add rule inet filter input udp dport 60123 accept
 ```
 
 ## 命令行参数说明
@@ -255,15 +285,21 @@ shadowsocks-server-remake/
 │   ├── server.example.json         # 单端口示例配置
 │   └── server.multiport.example.json # 多端口（servers[]）示例配置
 ├── deploy/
-│   ├── ss2022-server.service       # 安全加固的 systemd 服务单元（专用 ss2022 用户，支持单/多端口）
-│   ├── ss2022-server@.service      # 可选的 systemd 多实例模板单元
-│   └── sysctl-bbr.conf             # BBR + 16 MiB 缓冲（2 GiB VPS 平衡版）+ 低延迟长连接 sysctl 配置
+│   ├── ss2022-server.service            # 深度沙箱加固的 systemd 单元（端口 >= 1024 零特权能力，4.9 OK）
+│   ├── ss2022-server@.service           # 沙箱加固的 systemd 多实例模板单元
+│   ├── ss2022-fq-tuning.service         # 开机持久化主出口网卡 fq flow_limit=1000 调优服务
+│   ├── tune-fq-flow-limit.sh            # 自动识别出口网卡并调优 mq/fq flow_limit 的脚本
+│   ├── sysctl-bbr.conf                  # BBR + 16 MiB 缓冲 + 防碰撞临时端口范围 sysctl 配置
+│   ├── sysctl-security-hardening.conf   # 轻量内核与 TCP 安全加固（kptr、yama、rfc1337）
+│   ├── sshd-hardening.conf              # 后量子 KEX + 纯 Ed25519 + LoginGraceTime 30 SSH 加固模板
+│   ├── journald-size-limit.conf         # systemd-journald 100M / 1 个月磁盘限额
+│   └── unattended-upgrades-local        # 安全补丁自动更新（不自动重启、自动清理旧内核与无用依赖）
 ├── deploy-ss-rust/
-│   ├── deploy-ss-rust.sh           # Debian 13 shadowsocks-rust 一键部署参考脚本
-│   └── README.rust.md              # Shadowsocks-Rust 部署指南
+│   ├── deploy-ss-rust.sh                # Debian 13 shadowsocks-rust 一键部署参考脚本
+│   └── README.rust.md                   # Shadowsocks-Rust 部署指南
 ├── scripts/
-│   ├── install-debian13.sh         # Debian 13 一键编译安装、多端口配置与防火墙脚本
-│   └── package.sh                  # 源码 .tar.gz 与 Debian .deb 打包脚本
+│   ├── install-debian13.sh              # Debian 13 一键编译安装、VPS 全套加固调优与 --upgrade 脚本
+│   └── package.sh                       # 源码 .tar.gz 与 Debian .deb 打包脚本
 └── tests/test_server.c             # 单元测试 + 回环端到端 TCP/UDP/重放防护测试
 ```
 

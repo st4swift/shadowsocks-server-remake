@@ -8,7 +8,7 @@ cd "$ROOT_DIR"
 
 VERSION="$(awk -F'"' '/#define SS2022_SRV_VERSION/{print $2; exit}' include/ss2022_srv.h)"
 if [[ -z "$VERSION" ]]; then
-    VERSION="1.0.0"
+    VERSION="1.1.0"
 fi
 
 MODE="tarball"
@@ -39,7 +39,7 @@ if [[ "$MODE" == "tarball" ]]; then
 
     # Clean any stray macOS metadata or object files inside staging dir
     find "$STAGE_DIR/$PKG_NAME" \( -name '.DS_Store' -o -name '*.o' -o -name '*.d' \) -delete
-    chmod +x "$STAGE_DIR/$PKG_NAME/scripts/"*.sh
+    chmod +x "$STAGE_DIR/$PKG_NAME/scripts/"*.sh "$STAGE_DIR/$PKG_NAME/deploy/"*.sh
 
     OUT_TAR="dist/${PKG_NAME}.tar.gz"
     COPYFILE_DISABLE=1 tar -czf "$OUT_TAR" -C "$STAGE_DIR" "$PKG_NAME"
@@ -56,10 +56,10 @@ if [[ "$MODE" == "tarball" ]]; then
 Next steps to deploy on Debian 13:
   1. Upload to your Debian 13 server:
        scp ${OUT_TAR} root@YOUR_SERVER_IP:/tmp/
-  2. SSH into Debian 13 and run the one-click installer:
+  2. SSH into Debian 13 and run the one-click installer (includes VPS hardening & fq tuning):
        tar -xzf /tmp/${PKG_NAME}.tar.gz -C /tmp
        cd /tmp/${PKG_NAME}
-       sudo bash scripts/install-debian13.sh --ports 8388,8443,9000
+       sudo bash scripts/install-debian13.sh --ports 60123,60234
 EOF
     exit 0
 fi
@@ -81,17 +81,24 @@ trap 'rm -rf "$DEB_DIR"' EXIT
 mkdir -p \
     "$DEB_DIR/DEBIAN" \
     "$DEB_DIR/usr/local/bin" \
+    "$DEB_DIR/usr/local/sbin" \
     "$DEB_DIR/etc/ss2022" \
     "$DEB_DIR/etc/systemd/system" \
     "$DEB_DIR/etc/sysctl.d" \
     "$DEB_DIR/usr/share/doc/ss2022-server"
 
 install -m 0755 bin/ss2022-server "$DEB_DIR/usr/local/bin/ss2022-server"
+install -m 0755 deploy/tune-fq-flow-limit.sh "$DEB_DIR/usr/local/sbin/tune-fq-flow-limit.sh"
 install -m 0644 configs/server.example.json "$DEB_DIR/usr/share/doc/ss2022-server/server.example.json"
 install -m 0644 configs/server.multiport.example.json "$DEB_DIR/usr/share/doc/ss2022-server/server.multiport.example.json"
 install -m 0644 deploy/ss2022-server.service "$DEB_DIR/etc/systemd/system/ss2022-server.service"
 install -m 0644 deploy/ss2022-server@.service "$DEB_DIR/etc/systemd/system/ss2022-server@.service"
+install -m 0644 deploy/ss2022-fq-tuning.service "$DEB_DIR/etc/systemd/system/ss2022-fq-tuning.service"
 install -m 0644 deploy/sysctl-bbr.conf "$DEB_DIR/etc/sysctl.d/99-ss2022-bbr.conf"
+install -m 0644 deploy/sysctl-security-hardening.conf "$DEB_DIR/usr/share/doc/ss2022-server/sysctl-security-hardening.conf"
+install -m 0644 deploy/sshd-hardening.conf "$DEB_DIR/usr/share/doc/ss2022-server/sshd-hardening.conf"
+install -m 0644 deploy/journald-size-limit.conf "$DEB_DIR/usr/share/doc/ss2022-server/journald-size-limit.conf"
+install -m 0644 deploy/unattended-upgrades-local "$DEB_DIR/usr/share/doc/ss2022-server/unattended-upgrades-local"
 install -m 0644 README.md README.zh-CN.md "$DEB_DIR/usr/share/doc/ss2022-server/"
 
 cat > "$DEB_DIR/DEBIAN/control" <<EOF
