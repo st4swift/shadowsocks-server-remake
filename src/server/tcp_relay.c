@@ -2,8 +2,12 @@
 #include "crypto/crypto_2022.h"
 #include "server/dns.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
+#include <inttypes.h>
+#include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/socket.h>
 #include <sodium.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -421,6 +425,55 @@ static int srv_start_connect_target(srv_tcp_sess_t *s) {
     return srv_try_next_candidate(s);
 }
 
+static uint16_t srv_local_port(int fd) {
+    struct sockaddr_storage ss;
+    socklen_t slen = sizeof(ss);
+    if (getsockname(fd, (struct sockaddr *)&ss, &slen) != 0) {
+        return 0;
+    }
+    if (ss.ss_family == AF_INET) {
+        return ntohs(((const struct sockaddr_in *)&ss)->sin_port);
+    }
+    if (ss.ss_family == AF_INET6) {
+        return ntohs(((const struct sockaddr_in6 *)&ss)->sin6_port);
+    }
+    return 0;
+}
+
+static void srv_format_peer(int fd, char *buf, size_t len) {
+    struct sockaddr_storage ss;
+    socklen_t slen = sizeof(ss);
+    if (getpeername(fd, (struct sockaddr *)&ss, &slen) != 0) {
+        snprintf(buf, len, "unknown");
+        return;
+    }
+    char ip[INET6_ADDRSTRLEN] = "unknown";
+    uint16_t port = 0;
+    bool is_v6 = false;
+    if (ss.ss_family == AF_INET) {
+        const struct sockaddr_in *in = (const struct sockaddr_in *)&ss;
+        inet_ntop(AF_INET, &in->sin_addr, ip, sizeof(ip));
+        port = ntohs(in->sin_port);
+    } else if (ss.ss_family == AF_INET6) {
+        static const uint8_t v4mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)&ss;
+        port = ntohs(in6->sin6_port);
+        if (memcmp(in6->sin6_addr.s6_addr, v4mapped, sizeof(v4mapped)) == 0) {
+            struct in_addr v4;
+            memcpy(&v4, &in6->sin6_addr.s6_addr[12], sizeof(v4));
+            inet_ntop(AF_INET, &v4, ip, sizeof(ip));
+        } else {
+            inet_ntop(AF_INET6, &in6->sin6_addr, ip, sizeof(ip));
+            is_v6 = true;
+        }
+    }
+    if (is_v6) {
+        snprintf(buf, len, "[%s]:%u", ip, (unsigned)port);
+    } else {
+        snprintf(buf, len, "%s:%u", ip, (unsigned)port);
+    }
+}
+
 static int srv_process_client_rx(srv_tcp_sess_t *s) {
     const ss_srv_config_t *cfg = s->srv->cfg;
     size_t eih_len = (cfg->user_count > 0) ? 16 : ((cfg->psk_count > 1) ? ((cfg->psk_count - 1) * 16) : 0);
@@ -448,16 +501,28 @@ static int srv_process_client_rx(srv_tcp_sess_t *s) {
             uint8_t fixed[11];
             if (ss_aead_decrypt_next(&s->rx_aead, p + cfg->salt_len + eih_len,
                                      11 + SS2022_AEAD_TAG_LEN, fixed) != 0) {
-                LOG_DEBUG("TCP fixed header AEAD decrypt failed");
+                char peer[80];
+                srv_format_peer(s->cfd, peer, sizeof(peer));
+                LOG_WARN("TCP fixed header AEAD decrypt failed from %s (listen=%u)",
+                         peer, (unsigned)srv_local_port(s->cfd));
                 return -1;
             }
             uint64_t now_sec = ss_epoch_sec();
-            if (fixed[0] != 0x00 || !ss2022_validate_timestamp(ss_read_u64be(fixed + 1), now_sec)) {
-                LOG_WARN("TCP rejected invalid header type or timestamp skew");
+            uint64_t pkt_ts = ss_read_u64be(fixed + 1);
+            if (fixed[0] != 0x00 || !ss2022_validate_timestamp(pkt_ts, now_sec)) {
+                char peer[80];
+                srv_format_peer(s->cfd, peer, sizeof(peer));
+                uint64_t diff = (now_sec >= pkt_ts) ? (now_sec - pkt_ts) : (pkt_ts - now_sec);
+                char sign = (now_sec >= pkt_ts) ? '+' : '-';
+                LOG_WARN("TCP rejected invalid header type or timestamp skew from %s (listen=%u): type=0x%02x skew=%c%" PRIu64 "s",
+                         peer, (unsigned)srv_local_port(s->cfd), (unsigned)fixed[0], sign, diff);
                 return -1;
             }
             if (!ss_salt_filter_check_and_insert(&s->srv->salt_filter, s->req_salt, cfg->salt_len, now_sec)) {
-                LOG_WARN("TCP rejected replayed request salt (user=%s)", user_name);
+                char peer[80];
+                srv_format_peer(s->cfd, peer, sizeof(peer));
+                LOG_WARN("TCP rejected replayed request salt from %s (listen=%u, user=%s)",
+                         peer, (unsigned)srv_local_port(s->cfd), user_name);
                 return -1;
             }
 
