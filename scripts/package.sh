@@ -42,7 +42,12 @@ if [[ "$MODE" == "tarball" ]]; then
     chmod +x "$STAGE_DIR/$PKG_NAME/scripts/"*.sh "$STAGE_DIR/$PKG_NAME/deploy/"*.sh
 
     OUT_TAR="dist/${PKG_NAME}.tar.gz"
-    COPYFILE_DISABLE=1 tar -czf "$OUT_TAR" -C "$STAGE_DIR" "$PKG_NAME"
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        xattr -cr "$STAGE_DIR/$PKG_NAME" 2>/dev/null || true
+        COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -czf "$OUT_TAR" -C "$STAGE_DIR" "$PKG_NAME"
+    else
+        tar -czf "$OUT_TAR" -C "$STAGE_DIR" "$PKG_NAME"
+    fi
 
     echo "[OK] Source tarball created: $OUT_TAR"
     if command -v sha256sum >/dev/null 2>&1; then
