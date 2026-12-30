@@ -12,19 +12,34 @@ A lightweight, high-performance, native C11 **Shadowsocks 2022 (SIP022 + SIP023)
   - Built-in pure-C BLAKE3 key derivation + OpenSSL 3 pre-fetched `EVP_CIPHER` (`libcrypto`) / libsodium hardware-accelerated AEAD
 - **Dual-Stack IPv4 + IPv6 (TCP + UDP)**:
   - Single socket listens on `::` with `IPV6_V6ONLY=0` by default, accepting both IPv4 and IPv6 clients simultaneously
-  - Full-Cone NAT per-session dual-stack UDP relay (`AF_INET` + `AF_INET6`) with **O(1) hash session table** (up to 2,048 sessions, `300s` default timeout), **Linux `recvmmsg()` / `sendmmsg()` 32-packet batching** (256-packet tick budget), **pre-expanded `EVP_CIPHER_CTX`**, non-blocking async DNS with clean shutdown cancellation, and 4 MiB listen / 2 MiB outbound socket buffers (8 MiB / 4 MiB kernel) for smooth **YouTube 4K / Google QUIC (HTTP/3)**
+  - Full-Cone NAT per-session dual-stack UDP relay (`AF_INET` + `AF_INET6`) with **O(1) hash session table** (up to 2,048 sessions, `300s` default timeout), **Linux `recvmmsg()` / `sendmmsg()` 32-packet batching** (256-packet tick budget) with **per-worker shared batch buffers** across multi-port listeners, **pre-expanded `EVP_CIPHER_CTX`**, non-blocking async DNS (capped at 256 pending queries per listener) with clean shutdown cancellation, and 4 MiB listen / 2 MiB outbound socket buffers (8 MiB / 4 MiB kernel) for smooth **YouTube 4K / Google QUIC (HTTP/3)**
 - **Tuned for YouTube, Gemini, Antigravity & Google**:
-  - **Multi-core Linux `SO_REUSEPORT` worker threads** (`-w/--workers`, auto-scaled 1–8 CPU cores) compiled with `-O3` and **full ELF hardening** (`PIE`, `NX`, `Full RELRO`, `Stack Canary`, `FORTIFY_SOURCE=3`)
-  - **Bounded 4-thread persistent DNS worker pool** (1 MiB stack each) with **O(1) 2,048-entry hashed cache** (`300s` positive TTL, `5s` NXDOMAIN negative cache) and **IPv4-first** outbound resolution (`prefer_ipv4: true`) with automatic IPv6 fallback — prevents Google CAPTCHA/rate-limiting on VPS IPv6 subnets without spawning per-query threads
-  - **Zero-spin `epoll` + `signalfd` event loop** (automatically unregisters `SS_EV_NONE` watchers so backpressured or half-closed sockets never spin on `EPOLLHUP`/`EPOLLERR`; atomic `_Atomic bool` loop shutdown; macOS `kqueue` fallback)
+  - **Multi-core Linux `SO_REUSEPORT` worker threads** (`-w/--workers`, auto-scaled 1–8 CPU cores) compiled with `-O3` and **full ELF hardening** (`PIE`, `NX`, `Full RELRO`, `Stack Canary`, `FORTIFY_SOURCE=3`), using `accept4(..., SOCK_NONBLOCK | SOCK_CLOEXEC)` on Linux
+  - **Bounded 4-thread persistent DNS worker pool** (1 MiB stack each) with **O(1) 2,048-entry hashed cache** (`300s` positive TTL, `5s` NXDOMAIN negative cache, policy-isolated `block_private` filtering), **per-loop `eventfd` completion queue** on Linux (zero per-query `pipe()`/`epoll_ctl()`), and **IPv4-first** outbound resolution (`prefer_ipv4: true`) with automatic IPv6 fallback
+  - **Zero-spin `epoll` + `signalfd` + `eventfd` event loop** with **O(log T) min-heap timers**, instant cross-thread `eventfd` wakeup (zero idle polling), automatic `SS_EV_NONE` unregistering (no `EPOLLHUP`/`EPOLLERR` spin), and macOS `kqueue` fallback
   - **2 MiB bidirectional TCP backpressure**, zero-copy client `recv` directly into `c_rx`, automatic shrink-back for drained burst buffers (`>512 KiB` → `128 KiB`), 64 KiB AEAD chunks, **TCP Fast Open** (`qlen=256`, `listen=4096`), proper **TCP half-close** (`shutdown(SHUT_WR)`), `TCP_NODELAY`, `CLOCK_MONOTONIC_COARSE`, and Linux TCP keepalive (`15s/10s/3`) for long-lived **Gemini / Antigravity gRPC & HTTP/2** streams
 - **Active-Probe & Abuse Hardening**:
-  - TCP **Salt Replay Filter** (16,384-bucket hash table, 65s window, full 16-slot probe scan) rejecting handshake replay probes
-  - `±30s` timestamp validation and 2048-packet UDP sliding-window anti-replay (enforced **before** client address migration to prevent spoofed-replay session hijacking)
-  - **Comprehensive SSRF protection** (`block_private: true` by default) blocking loopback, RFC1918, `0.0.0.0/8`, `100.64.0.0/10` (CGNAT), `192.0.0.0/24`, `198.18.0.0/15`, link-local, multicast/reserved, IPv6 ULA/multicast, and IPv4-mapped/NAT64 (`64:ff9b::/96`) private targets, plus NUL-byte domain rejection and strict `1..65535` port validation
+  - **Cross-worker shared 64-shard TCP Salt Replay Filter** (16,384 buckets per listener port, 65s window, fail-closed on probe saturation) rejecting handshake replay probes across `SO_REUSEPORT` workers
+  - Per-worker TCP connection cap (`4096`), AEAD 96-bit nonce / UDP `server_pkt_id` exhaustion guards, `±30s` timestamp validation, and 2048-packet UDP sliding-window anti-replay (enforced **before** client address migration to prevent spoofed-replay session hijacking)
+  - **Comprehensive SSRF protection** (`block_private: true` by default) blocking loopback, RFC1918, `0.0.0.0/8`, `100.64.0.0/10` (CGNAT), `192.0.0.0/24`, `198.18.0.0/15`, link-local, multicast/reserved, IPv6 ULA/multicast, and IPv4-mapped/NAT64 (`64:ff9b::/96`) private targets, plus NUL-byte domain rejection, strict `1..65535` port validation, world-readable config warnings, and sensitive key zeroization
 
-- **Production Debian 13 VPS Hardening & Tuning Built-In (`v1.1.0`)**:
-  - **One-click VPS optimization** in `scripts/install-debian13.sh`: BBR + 16 MiB socket buffers (balanced for 2 GiB VPS), collision-free `ip_local_port_range=10240 60000` + automatic `ip_local_reserved_ports`, persistent NIC `fq flow_limit=1000` (eliminates single-flow QUIC/UDP tail drops), deep systemd sandbox (`systemd-analyze security` **`4.9 OK`**, auto-dropping `CAP_NET_BIND_SERVICE` for ports `≥ 1024`), kernel security sysctl (`kptr_restrict`, `yama.ptrace_scope`, `send_redirects=0`, `tcp_rfc1337`), anti-lockout post-quantum Ed25519 SSH hardening, UFW auto-enable with SSH rate-limiting, `journald` 100M cap, `unattended-upgrades` (no auto-reboot + unused kernel/dep cleanup), `tuned.service` cleanup, and optional persistent `--dns`
+- **Production Debian 13 VPS Hardening & Tuning Built-In (`v1.2.0`)**:
+  - **One-click VPS optimization** in `scripts/install-debian13.sh`: BBR + 16 MiB socket buffers (balanced for 2 GiB VPS), collision-free `ip_local_port_range=10240 60000` + automatic `ip_local_reserved_ports`, persistent NIC `fq flow_limit=1000` (eliminates single-flow QUIC/UDP tail drops), deep systemd sandbox (zero capabilities for ports `≥ 1024`, `PrivateDevices`, `RestrictNamespaces`, `SystemCallFilter=@system-service`, `UMask=0077`), automatic binary rollback if `--upgrade` restart fails, kernel security sysctl (`kptr_restrict`, `yama.ptrace_scope`, `send_redirects=0`, `tcp_rfc1337`), anti-lockout post-quantum Ed25519 SSH hardening, UFW auto-enable with SSH rate-limiting, `journald` 100M cap, `unattended-upgrades` (no auto-reboot + unused kernel/dep cleanup), `tuned.service` cleanup, and optional persistent `--dns`
+
+## What's New in v1.2.0
+
+- **Security & Anti-Abuse**:
+  - Upgraded the TCP Salt Replay Filter to a **64-shard cross-worker shared** table per listener port with **fail-closed** protection on probe saturation (eliminating cross-worker replay gaps under `SO_REUSEPORT`).
+  - Added per-worker TCP connection caps (`4096`), UDP pending async DNS queue caps (`256`), AEAD 96-bit nonce and UDP `server_pkt_id` exhaustion guards, `fstat()` regular-file + world-readable config permission checks, `O_NOFOLLOW | O_CLOEXEC` for PID and log files, and `sodium_memzero()` scrubbing for transient key/config buffers.
+- **Stability & Resource Management**:
+  - Isolated `block_private` filtering from shared DNS cache storage so mixed-policy listeners never poison each other's cache.
+  - Added Linux `eventfd` wakeup to `ss_loop_stop()` (eliminating idle 500ms polling wakeups), explicit thread-local OpenSSL `EVP_CIPHER_CTX` cleanup on worker exit, atomic log-level checks, and exit verification in the `stop` subcommand.
+- **Performance**:
+  - Replaced Linux `epoll` timer linked-list scans with an **O(log T) min-heap** (`O(1)` timeout lookup).
+  - Replaced per-query async DNS `pipe()` with a **per-loop `eventfd` completion queue** on Linux, switched TCP accepts to `accept4(..., SOCK_NONBLOCK | SOCK_CLOEXEC)`, hoisted `ss_now_ms()` out of hot TCP I/O loops, added idle early-return to UDP maintenance, and shared one UDP `recvmmsg`/`sendmmsg` batch buffer per worker across multi-port listeners (~4 MiB saved per extra port per worker).
+- **Debian 13 Deployment & Build**:
+  - Hardened both systemd units (`PrivateDevices`, `ProtectClock`, `ProtectKernelLogs`, `RestrictNamespaces`, `LockPersonality`, `SystemCallFilter=@system-service`, `UMask=0077`).
+  - Added `server_port` alias recognition and automatic binary rollback on `--upgrade` restart failure in `scripts/install-debian13.sh`, `PREFIX`/`DESTDIR` support in `Makefile`, and `iproute2` + `ss2022-fq-tuning.service` cleanup in `scripts/package.sh`.
 
 ## Quick Start on Debian 13 (Trixie)
 
@@ -34,15 +49,15 @@ On your Mac (or Linux), package a clean release tarball:
 
 ```bash
 make package
-# Creates dist/ss2022-server-1.1.0.tar.gz
-scp dist/ss2022-server-1.1.0.tar.gz root@YOUR_SERVER_IP:/tmp/
+# Creates dist/ss2022-server-1.2.0.tar.gz
+scp dist/ss2022-server-1.2.0.tar.gz root@YOUR_SERVER_IP:/tmp/
 ```
 
 On Debian 13, unpack and run the one-click installer (high ports such as `60123,60234` are recommended to avoid privileged-port capabilities and well-known port throttling):
 
 ```bash
-tar -xzf /tmp/ss2022-server-1.1.0.tar.gz -C /tmp
-cd /tmp/ss2022-server-1.1.0
+tar -xzf /tmp/ss2022-server-1.2.0.tar.gz -C /tmp
+cd /tmp/ss2022-server-1.2.0
 sudo bash scripts/install-debian13.sh --ports 60123,60234
 
 # Optional: also pin fastest upstream DNS for your VPS region (persisted across reboots):
@@ -212,7 +227,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now ss2022-fq-tuning.service
 ```
 
-> **Debian 13 OS checklist**: Ensure NTP clock sync is active (`timedatectl status` -> `System clock synchronized: yes`, required by SIP022 `±30s` timestamp checks), verify `systemd-analyze security ss2022-server.service` (`4.9 OK` when all ports `≥ 1024`), and use a low-latency DNS resolver for your VPS region (e.g. `--dns 8.8.8.8,1.1.1.1`).
+> **Debian 13 OS checklist**: Ensure NTP clock sync is active (`timedatectl status` -> `System clock synchronized: yes`, required by SIP022 `±30s` timestamp checks), verify `systemd-analyze security ss2022-server.service` (strict sandbox with zero capabilities when all ports `≥ 1024`), and use a low-latency DNS resolver for your VPS region (e.g. `--dns 8.8.8.8,1.1.1.1`).
 
 ### 3. Open Both TCP and UDP Ports in Firewall
 

@@ -3,16 +3,18 @@
 #include "server/dns.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <sodium.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#define SS_UDP_MAX_SESSIONS 2048
-#define SS_UDP_BATCH_SIZE   32
-#define SS_UDP_TICK_BUDGET  256
-#define SS_UDP_MAX_PKT      65536
+#define SS_UDP_MAX_SESSIONS    2048
+#define SS_UDP_MAX_PENDING_DNS 256
+#define SS_UDP_BATCH_SIZE      32
+#define SS_UDP_TICK_BUDGET     256
+#define SS_UDP_MAX_PKT         65536
 
 typedef struct {
     ss_udp_server_t *srv;
@@ -91,6 +93,7 @@ struct ss_udp_server {
 
     /* Tracked in-flight async DNS lookups so stop() cancels them cleanly without UAF */
     udp_pending_dns_t *pending_dns;
+    size_t pending_dns_count;
 
     udp_sess_t sessions[SS_UDP_MAX_SESSIONS];
     uint64_t active_sessions;
@@ -98,6 +101,62 @@ struct ss_udp_server {
     uint64_t bytes_rx;
     uint64_t tx_drops;
 };
+
+/* Share one ~4 MiB udp_io_batch_t per event loop across all UDP listeners on that worker */
+typedef struct udp_batch_node {
+    ss_loop_t *loop;
+    udp_io_batch_t *batch;
+    size_t refcnt;
+    struct udp_batch_node *next;
+} udp_batch_node_t;
+
+static pthread_mutex_t g_udp_batch_mu = PTHREAD_MUTEX_INITIALIZER;
+static udp_batch_node_t *g_udp_batch_list = NULL;
+
+static udp_io_batch_t *udp_batch_acquire(ss_loop_t *loop) {
+    pthread_mutex_lock(&g_udp_batch_mu);
+    for (udp_batch_node_t *n = g_udp_batch_list; n; n = n->next) {
+        if (n->loop == loop) {
+            n->refcnt++;
+            udp_io_batch_t *b = n->batch;
+            pthread_mutex_unlock(&g_udp_batch_mu);
+            return b;
+        }
+    }
+    udp_batch_node_t *node = (udp_batch_node_t *)calloc(1, sizeof(*node));
+    udp_io_batch_t *batch = (udp_io_batch_t *)calloc(1, sizeof(*batch));
+    if (!node || !batch) {
+        free(node);
+        free(batch);
+        pthread_mutex_unlock(&g_udp_batch_mu);
+        return NULL;
+    }
+    node->loop = loop;
+    node->batch = batch;
+    node->refcnt = 1;
+    node->next = g_udp_batch_list;
+    g_udp_batch_list = node;
+    pthread_mutex_unlock(&g_udp_batch_mu);
+    return batch;
+}
+
+static void udp_batch_release(ss_loop_t *loop) {
+    pthread_mutex_lock(&g_udp_batch_mu);
+    udp_batch_node_t **pp = &g_udp_batch_list;
+    while (*pp) {
+        udp_batch_node_t *n = *pp;
+        if (n->loop == loop) {
+            if (--n->refcnt == 0) {
+                *pp = n->next;
+                free(n->batch);
+                free(n);
+            }
+            break;
+        }
+        pp = &n->next;
+    }
+    pthread_mutex_unlock(&g_udp_batch_mu);
+}
 
 static inline size_t sid_hash_idx(uint64_t sid) {
     sid ^= sid >> 33;
@@ -149,6 +208,7 @@ static size_t udp_encode_upstream_packet(udp_sess_t *s,
     int alen = ss_addr_encode_socks(&src, addr_enc, sizeof(addr_enc));
     if (alen <= 0) return 0;
 
+    if (s->server_pkt_id == UINT64_MAX) return 0;
     uint16_t pad_len = (src.port == 53 && ulen < 900) ? ss_crypto_random_range(1, 32) : 0;
     uint64_t spkt_id = s->server_pkt_id++;
     size_t rb = 0;
@@ -404,6 +464,7 @@ static void udp_pending_unlink(udp_pending_dns_t *p) {
     if (p->prev) p->prev->next = p->next;
     else p->srv->pending_dns = p->next;
     if (p->next) p->next->prev = p->prev;
+    if (p->srv->pending_dns_count > 0) p->srv->pending_dns_count--;
     p->prev = NULL;
     p->next = NULL;
 }
@@ -542,6 +603,10 @@ static void udp_process_client_packet(ss_udp_server_t *srv,
                                        &dst_ss, &dst_len, 1);
         if (fast < 0) return;
         if (fast == 0) {
+            if (srv->pending_dns_count >= SS_UDP_MAX_PENDING_DNS) {
+                srv->tx_drops++;
+                return;
+            }
             /* Non-blocking async DNS so UDP domain miss never stalls the event loop */
             udp_pending_dns_t *p = (udp_pending_dns_t *)calloc(1, sizeof(*p));
             if (!p) return;
@@ -565,6 +630,7 @@ static void udp_process_client_packet(ss_udp_server_t *srv,
             p->next = srv->pending_dns;
             if (srv->pending_dns) srv->pending_dns->prev = p;
             srv->pending_dns = p;
+            srv->pending_dns_count++;
             return;
         }
     } else {
@@ -641,6 +707,7 @@ static void udp_listen_io_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
 static void udp_maint_cb(ss_loop_t *loop, ss_timer_t *t) {
     (void)loop;
     ss_udp_server_t *srv = (ss_udp_server_t *)t->arg;
+    if (srv->active_sessions == 0) return;
     uint64_t now = ss_now_ms();
     uint64_t max_idle = (uint64_t)srv->cfg->udp_timeout_sec * 1000ULL;
     for (size_t i = 0; i < SS_UDP_MAX_SESSIONS; i++) {
@@ -691,7 +758,7 @@ ss_udp_server_t *ss_udp_server_start(ss_loop_t *loop, const ss_srv_config_t *cfg
         close(fd);
         return NULL;
     }
-    srv->io_batch = (udp_io_batch_t *)calloc(1, sizeof(*srv->io_batch));
+    srv->io_batch = udp_batch_acquire(loop);
     if (!srv->io_batch) {
         close(fd);
         free(srv);
@@ -704,7 +771,7 @@ ss_udp_server_t *ss_udp_server_start(ss_loop_t *loop, const ss_srv_config_t *cfg
         srv->ipsk_ecb_dec = ss2022_aes_ecb_ctx_new(cfg->psks[0], cfg->key_len, false);
         if (!srv->ipsk_ecb_dec) {
             close(fd);
-            free(srv->io_batch);
+            udp_batch_release(loop);
             free(srv);
             return NULL;
         }
@@ -745,7 +812,7 @@ void ss_udp_server_stop(ss_udp_server_t *srv) {
         EVP_CIPHER_CTX_free(srv->ipsk_ecb_dec);
         srv->ipsk_ecb_dec = NULL;
     }
-    free(srv->io_batch);
+    udp_batch_release(srv->loop);
     free(srv);
 }
 

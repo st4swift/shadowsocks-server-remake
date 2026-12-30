@@ -8,7 +8,7 @@ cd "$ROOT_DIR"
 
 VERSION="$(awk -F'"' '/#define SS2022_SRV_VERSION/{print $2; exit}' include/ss2022_srv.h)"
 if [[ -z "$VERSION" ]]; then
-    VERSION="1.1.0"
+    VERSION="1.2.0"
 fi
 
 MODE="tarball"
@@ -37,8 +37,8 @@ if [[ "$MODE" == "tarball" ]]; then
         fi
     done
 
-    # Clean any stray macOS metadata or object files inside staging dir
-    find "$STAGE_DIR/$PKG_NAME" \( -name '.DS_Store' -o -name '*.o' -o -name '*.d' \) -delete
+    # Clean any stray macOS metadata, backup, or object files inside staging dir
+    find "$STAGE_DIR/$PKG_NAME" \( -name '.DS_Store' -o -name '*.o' -o -name '*.d' -o -name '*.orig' -o -name '*.bak' \) -delete
     chmod +x "$STAGE_DIR/$PKG_NAME/scripts/"*.sh "$STAGE_DIR/$PKG_NAME/deploy/"*.sh
 
     OUT_TAR="dist/${PKG_NAME}.tar.gz"
@@ -107,7 +107,7 @@ Version: ${VERSION}
 Section: net
 Priority: optional
 Architecture: ${ARCH}
-Depends: libssl3t64 | libssl3, libsodium23, libjson-c5
+Depends: libssl3t64 | libssl3, libsodium23, libjson-c5, iproute2
 Maintainer: ss2022-server
 Description: Native C11 Shadowsocks 2022 (SIP022 + SIP023) dual-stack multi-port server
  High-performance Shadowsocks 2022 server built in C11 with Linux epoll,
@@ -155,6 +155,8 @@ set -e
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     systemctl stop ss2022-server >/dev/null 2>&1 || true
     systemctl disable ss2022-server >/dev/null 2>&1 || true
+    systemctl stop ss2022-fq-tuning.service >/dev/null 2>&1 || true
+    systemctl disable ss2022-fq-tuning.service >/dev/null 2>&1 || true
 fi
 EOF
 chmod 0755 "$DEB_DIR/DEBIAN/prerm"

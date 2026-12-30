@@ -3,6 +3,7 @@
 
 #include "config/config.h"
 #include <openssl/evp.h>
+#include <pthread.h>
 
 #define SS2022_AEAD_TAG_LEN       16
 #define SS2022_AEAD_NONCE_LEN     12
@@ -17,6 +18,7 @@ typedef struct {
     size_t key_len;
     uint8_t nonce[SS2022_AEAD_NONCE_LEN];
     bool is_encrypt;
+    bool nonce_exhausted;
     EVP_CIPHER_CTX *evp;
 } ss_aead_ctx_t;
 
@@ -30,8 +32,10 @@ typedef struct {
     uint64_t bitmap[SS2022_REPLAY_BITMAP_WORDS];
 } ss_replay_window_t;
 
-/* TCP Salt Replay Filter (rejects duplicate salts within 60s against active probing) */
-#define SS2022_SALT_FILTER_BUCKETS 16384
+/* Thread-safe sharded TCP Salt Replay Filter (shared across SO_REUSEPORT workers) */
+#define SS2022_SALT_FILTER_SHARDS      64
+#define SS2022_SALT_FILTER_SHARD_SIZE  256
+#define SS2022_SALT_FILTER_BUCKETS     (SS2022_SALT_FILTER_SHARDS * SS2022_SALT_FILTER_SHARD_SIZE)
 
 typedef struct {
     bool used;
@@ -41,10 +45,12 @@ typedef struct {
 } ss_salt_slot_t;
 
 typedef struct {
+    pthread_mutex_t locks[SS2022_SALT_FILTER_SHARDS];
     ss_salt_slot_t slots[SS2022_SALT_FILTER_BUCKETS];
 } ss_salt_filter_t;
 
 int      ss_crypto_global_init(void);
+void     ss_crypto_thread_cleanup(void);
 void     ss_crypto_random_bytes(void *buf, size_t len);
 uint16_t ss_crypto_random_range(uint16_t min_val, uint16_t max_val);
 
@@ -110,7 +116,8 @@ void ss_replay_window_init(ss_replay_window_t *win);
 bool ss_replay_window_accept(ss_replay_window_t *win, uint64_t packet_id);
 
 void ss_salt_filter_init(ss_salt_filter_t *f);
-/* Returns true if salt is fresh (and inserts it); false if duplicate replay detected */
+void ss_salt_filter_destroy(ss_salt_filter_t *f);
+/* Returns true if salt is fresh (and inserts it); false if duplicate replay detected or shard window saturated */
 bool ss_salt_filter_check_and_insert(ss_salt_filter_t *f, const uint8_t *salt, size_t salt_len, uint64_t now_sec);
 
 #endif /* SS2022_SRV_CRYPTO_H */

@@ -1,6 +1,7 @@
 #include "event/loop.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -22,13 +23,15 @@ typedef struct {
 } coalesced_io_t;
 
 #ifdef __linux__
-/* ==================== Linux epoll + signalfd backend (Debian 13) ==================== */
+/* ==================== Linux epoll + signalfd + eventfd backend (Debian 13) ==================== */
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/signalfd.h>
 
 struct ss_loop {
     int epfd;
     int sigfd;
+    int wakefd;
     sigset_t sigmask;
     _Atomic bool running;
     uintptr_t next_timer_id;
@@ -36,13 +39,92 @@ struct ss_loop {
     ss_sig_entry_t sigs[SS_MAX_SIGNALS];
     size_t sig_count;
 
-    ss_timer_t *timers_head;
+    ss_timer_t **timer_heap;
+    size_t timer_count;
+    size_t timer_cap;
     ss_timer_t *cur_timers[SS_MAX_EVENTS];
     size_t cur_timer_count;
 
     coalesced_io_t cur_ios[SS_MAX_EVENTS];
     size_t cur_io_count;
 };
+
+static inline bool timer_less(const ss_timer_t *a, const ss_timer_t *b) {
+    if (a->expires_ms != b->expires_ms) return a->expires_ms < b->expires_ms;
+    return a->id < b->id;
+}
+
+static inline void timer_heap_swap(ss_loop_t *loop, size_t i, size_t j) {
+    ss_timer_t *tmp = loop->timer_heap[i];
+    loop->timer_heap[i] = loop->timer_heap[j];
+    loop->timer_heap[j] = tmp;
+    loop->timer_heap[i]->heap_idx = i;
+    loop->timer_heap[j]->heap_idx = j;
+}
+
+static void timer_heap_sift_up(ss_loop_t *loop, size_t idx) {
+    while (idx > 0) {
+        size_t parent = (idx - 1) / 2;
+        if (!timer_less(loop->timer_heap[idx], loop->timer_heap[parent])) break;
+        timer_heap_swap(loop, idx, parent);
+        idx = parent;
+    }
+}
+
+static void timer_heap_sift_down(ss_loop_t *loop, size_t idx) {
+    for (;;) {
+        size_t left = idx * 2 + 1;
+        size_t right = left + 1;
+        size_t smallest = idx;
+        if (left < loop->timer_count && timer_less(loop->timer_heap[left], loop->timer_heap[smallest])) {
+            smallest = left;
+        }
+        if (right < loop->timer_count && timer_less(loop->timer_heap[right], loop->timer_heap[smallest])) {
+            smallest = right;
+        }
+        if (smallest == idx) break;
+        timer_heap_swap(loop, idx, smallest);
+        idx = smallest;
+    }
+}
+
+static int timer_heap_push(ss_loop_t *loop, ss_timer_t *t) {
+    if (loop->timer_count == loop->timer_cap) {
+        size_t new_cap = (loop->timer_cap == 0) ? 64 : (loop->timer_cap * 2);
+        if (new_cap < loop->timer_cap) return -1;
+        ss_timer_t **nb = (ss_timer_t **)realloc(loop->timer_heap, new_cap * sizeof(*nb));
+        if (!nb) return -1;
+        loop->timer_heap = nb;
+        loop->timer_cap = new_cap;
+    }
+    size_t idx = loop->timer_count++;
+    loop->timer_heap[idx] = t;
+    t->heap_idx = idx;
+    timer_heap_sift_up(loop, idx);
+    return 0;
+}
+
+static void timer_heap_remove(ss_loop_t *loop, ss_timer_t *t) {
+    size_t idx = t->heap_idx;
+    if (idx >= loop->timer_count || loop->timer_heap[idx] != t) return;
+    size_t last = --loop->timer_count;
+    t->heap_idx = SIZE_MAX;
+    if (idx == last) return;
+    loop->timer_heap[idx] = loop->timer_heap[last];
+    loop->timer_heap[idx]->heap_idx = idx;
+    if (idx > 0 && timer_less(loop->timer_heap[idx], loop->timer_heap[(idx - 1) / 2])) {
+        timer_heap_sift_up(loop, idx);
+    } else {
+        timer_heap_sift_down(loop, idx);
+    }
+}
+
+static ss_timer_t *timer_heap_pop(ss_loop_t *loop) {
+    if (loop->timer_count == 0) return NULL;
+    ss_timer_t *top = loop->timer_heap[0];
+    timer_heap_remove(loop, top);
+    return top;
+}
 
 static uint32_t to_epoll_events(uint32_t ev) {
     uint32_t m = 0;
@@ -61,6 +143,17 @@ ss_loop_t *ss_loop_create(void) {
         return NULL;
     }
     loop->sigfd = -1;
+    loop->wakefd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (loop->wakefd >= 0) {
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLIN;
+        ev.data.ptr = &loop->wakefd; /* sentinel pointer */
+        if (epoll_ctl(loop->epfd, EPOLL_CTL_ADD, loop->wakefd, &ev) < 0) {
+            close(loop->wakefd);
+            loop->wakefd = -1;
+        }
+    }
     sigemptyset(&loop->sigmask);
     loop->next_timer_id = 1;
     return loop;
@@ -68,13 +161,24 @@ ss_loop_t *ss_loop_create(void) {
 
 void ss_loop_destroy(ss_loop_t *loop) {
     if (!loop) return;
+    free(loop->timer_heap);
+    loop->timer_heap = NULL;
+    loop->timer_count = 0;
+    loop->timer_cap = 0;
+    if (loop->wakefd >= 0) close(loop->wakefd);
     if (loop->sigfd >= 0) close(loop->sigfd);
     if (loop->epfd >= 0) close(loop->epfd);
     free(loop);
 }
 
 void ss_loop_stop(ss_loop_t *loop) {
-    if (loop) atomic_store_explicit(&loop->running, false, memory_order_release);
+    if (!loop) return;
+    atomic_store_explicit(&loop->running, false, memory_order_release);
+    if (loop->wakefd >= 0) {
+        uint64_t one = 1;
+        ssize_t unused = write(loop->wakefd, &one, sizeof(one));
+        (void)unused;
+    }
 }
 
 int ss_io_start(ss_loop_t *loop, ss_io_t *w, int fd, uint32_t events, ss_io_cb cb, void *arg) {
@@ -162,8 +266,11 @@ int ss_timer_start(ss_loop_t *loop, ss_timer_t *t, uint64_t interval_ms, bool re
     t->cb = cb;
     t->arg = arg;
     t->active = true;
-    t->next = loop->timers_head;
-    loop->timers_head = t;
+    t->heap_idx = SIZE_MAX;
+    if (timer_heap_push(loop, t) != 0) {
+        t->active = false;
+        return -1;
+    }
     return 0;
 }
 
@@ -173,15 +280,9 @@ void ss_timer_stop(ss_loop_t *loop, ss_timer_t *t) {
         if (loop->cur_timers[i] == t) loop->cur_timers[i] = NULL;
     }
     if (!t->active) return;
-    ss_timer_t **pp = &loop->timers_head;
-    while (*pp) {
-        if (*pp == t) {
-            *pp = t->next;
-            break;
-        }
-        pp = &(*pp)->next;
+    if (t->heap_idx != SIZE_MAX) {
+        timer_heap_remove(loop, t);
     }
-    t->next = NULL;
     t->active = false;
 }
 
@@ -214,15 +315,14 @@ int ss_loop_on_signal(ss_loop_t *loop, int signo, ss_signal_cb cb, void *arg) {
 }
 
 static int compute_epoll_timeout_ms(const ss_loop_t *loop) {
-    uint64_t now = ss_now_ms();
-    int timeout = 500;
-    for (const ss_timer_t *t = loop->timers_head; t; t = t->next) {
-        if (!t->active) continue;
-        if (t->expires_ms <= now) return 0;
-        uint64_t rem = t->expires_ms - now;
-        if (rem < (uint64_t)timeout) timeout = (int)rem;
+    if (loop->timer_count == 0) {
+        return (loop->wakefd >= 0) ? -1 : 500;
     }
-    return timeout;
+    uint64_t now = ss_now_ms();
+    const ss_timer_t *earliest = loop->timer_heap[0];
+    if (earliest->expires_ms <= now) return 0;
+    uint64_t rem = earliest->expires_ms - now;
+    return (rem > (uint64_t)INT_MAX) ? INT_MAX : (int)rem;
 }
 
 int ss_loop_run(ss_loop_t *loop) {
@@ -241,6 +341,11 @@ int ss_loop_run(ss_loop_t *loop) {
         bool got_signal = false;
         loop->cur_io_count = 0;
         for (int i = 0; i < nev; i++) {
+            if (events[i].data.ptr == &loop->wakefd) {
+                uint64_t v = 0;
+                while (read(loop->wakefd, &v, sizeof(v)) > 0) {}
+                continue;
+            }
             if (events[i].data.ptr == &loop->sigfd) {
                 got_signal = true;
                 continue;
@@ -269,24 +374,38 @@ int ss_loop_run(ss_loop_t *loop) {
             }
         }
 
-        /* Collect & dispatch expired timers */
+        /* Collect & dispatch expired timers from min-heap in O(k log T) */
         uint64_t now = ss_now_ms();
         loop->cur_timer_count = 0;
-        for (ss_timer_t *t = loop->timers_head; t && loop->cur_timer_count < SS_MAX_EVENTS; t = t->next) {
-            if (t->active && t->expires_ms <= now) {
-                loop->cur_timers[loop->cur_timer_count++] = t;
-            }
+        while (loop->timer_count > 0 &&
+               loop->timer_heap[0]->expires_ms <= now &&
+               loop->cur_timer_count < SS_MAX_EVENTS) {
+            loop->cur_timers[loop->cur_timer_count++] = timer_heap_pop(loop);
         }
-        for (size_t i = 0; i < loop->cur_timer_count && atomic_load_explicit(&loop->running, memory_order_acquire); i++) {
-            ss_timer_t *t = loop->cur_timers[i];
-            loop->cur_timers[i] = NULL;
+        size_t ti = 0;
+        for (; ti < loop->cur_timer_count && atomic_load_explicit(&loop->running, memory_order_acquire); ti++) {
+            ss_timer_t *t = loop->cur_timers[ti];
+            loop->cur_timers[ti] = NULL;
             if (t && t->active && t->cb) {
                 if (t->repeat) {
                     t->expires_ms = ss_now_ms() + t->interval_ms;
+                    if (timer_heap_push(loop, t) != 0) {
+                        t->active = false;
+                    }
                 } else {
-                    ss_timer_stop(loop, t);
+                    t->active = false;
                 }
                 t->cb(loop, t);
+            }
+        }
+        /* Re-insert any popped timers that were not dispatched due to ss_loop_stop() */
+        for (; ti < loop->cur_timer_count; ti++) {
+            ss_timer_t *t = loop->cur_timers[ti];
+            loop->cur_timers[ti] = NULL;
+            if (t && t->active && t->heap_idx == SIZE_MAX) {
+                if (timer_heap_push(loop, t) != 0) {
+                    t->active = false;
+                }
             }
         }
 

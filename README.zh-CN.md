@@ -12,19 +12,34 @@
   - 内置纯 C BLAKE3 密钥派生，结合 OpenSSL 3 预 fetch `EVP_CIPHER`（`libcrypto`）与 libsodium 硬件加速 AEAD
 - **IPv4 + IPv6 双栈（TCP + UDP）**：
   - 默认监听 `::` 且 `IPV6_V6ONLY=0`，单端口同时接入 IPv4 与 IPv6 客户端
-  - 每会话独立双栈（`AF_INET` + `AF_INET6`）Full-Cone NAT UDP 转发，采用 **O(1) 哈希会话表**（最多 2,048 会话，默认超时 `300s`）、**Linux `recvmmsg()` / `sendmmsg()` 32 包批量收发**（256 包单 tick 预算）、**预展开 `EVP_CIPHER_CTX`**、可安全取消的非阻塞异步 DNS 与 4 MiB 监听 / 2 MiB 出站缓冲区（内核 8 MiB / 4 MiB），流畅承载 **YouTube 4K / Google QUIC（HTTP/3）**
+  - 每会话独立双栈（`AF_INET` + `AF_INET6`）Full-Cone NAT UDP 转发，采用 **O(1) 哈希会话表**（最多 2,048 会话，默认超时 `300s`）、**Linux `recvmmsg()` / `sendmmsg()` 32 包批量收发**（256 包单 tick 预算）与 **同 worker 多端口共享批处理缓冲**、**预展开 `EVP_CIPHER_CTX`**、带队列上限（每监听 256）且可安全取消的非阻塞异步 DNS 与 4 MiB 监听 / 2 MiB 出站缓冲区（内核 8 MiB / 4 MiB），流畅承载 **YouTube 4K / Google QUIC（HTTP/3）**
 - **针对 YouTube / Gemini / Antigravity / Google 专项优化**：
-  - **Linux `SO_REUSEPORT` 多核多线程 Worker**（`-w/--workers`，自动按 CPU 核数 1–8 扩展），配合 `-O3` 与 **全套 ELF 二进制安全加固**（`PIE`、`NX`、`Full RELRO`、`Stack Canary`、`FORTIFY_SOURCE=3`）
-  - **4 线程常驻 DNS 工作线程池**（每线程 1 MiB 栈）+ **O(1) 2,048 槽哈希缓存**（正向 300s、NXDOMAIN 负缓存 5s），默认 **IPv4 优先**（`prefer_ipv4: true`）并自动回退 IPv6，避免 VPS IPv6 网段触发 Google 人机验证或限速，杜绝按查询频繁建线程
-  - **零空转 `epoll` + `signalfd` 事件循环**（暂停或半关闭 `SS_EV_NONE` 时自动从 `epoll` 摘除，彻底杜绝 `EPOLLHUP`/`EPOLLERR` 100% CPU 空转；`_Atomic bool` 原子安全停机；macOS 自动切换 `kqueue`）
+  - **Linux `SO_REUSEPORT` 多核多线程 Worker**（`-w/--workers`，自动按 CPU 核数 1–8 扩展），配合 `-O3` 与 **全套 ELF 二进制安全加固**（`PIE`、`NX`、`Full RELRO`、`Stack Canary`、`FORTIFY_SOURCE=3`），Linux 端采用 `accept4(..., SOCK_NONBLOCK | SOCK_CLOEXEC)`
+  - **4 线程常驻 DNS 工作线程池**（每线程 1 MiB 栈）+ **O(1) 2,048 槽哈希缓存**（正向 300s、NXDOMAIN 负缓存 5s，按 `block_private` 策略隔离过滤）、**Linux 每循环共享 `eventfd` 完成队列**（零单次 `pipe()`/`epoll_ctl()`），默认 **IPv4 优先**（`prefer_ipv4: true`）并自动回退 IPv6
+  - **零空转 `epoll` + `signalfd` + `eventfd` 事件循环**：内置 **O(log T) 最小堆定时器**、`eventfd` 跨线程即时唤醒（空闲零轮询）、`SS_EV_NONE` 自动摘除防 `EPOLLHUP`/`EPOLLERR` 空转；macOS 自动切换 `kqueue`
   - **2 MiB 双向 TCP 背压**、客户端零拷贝直接 `recv` 入 `c_rx`、超 512 KiB 突发缓冲排空后自动缩回 128 KiB、64 KiB AEAD 分块、**TCP Fast Open**（`qlen=256`、`listen=4096`）、完整 **TCP 半关闭**（`shutdown(SHUT_WR)`）、`TCP_NODELAY`、`CLOCK_MONOTONIC_COARSE` 及 Linux TCP Keepalive（`15s/10s/3`），保障 **Gemini / Antigravity gRPC 与 HTTP/2 长连接** 稳定不掉线
 - **抗主动探测与安全加固**：
-  - TCP **Salt 重放过滤器**（16,384 桶哈希表，65s 窗口，完整 16 槽探测扫描）拒绝重放握手探测
-  - `±30s` 时间戳校验与 2048 包 UDP 滑动窗口防重放（**先校验重放再迁移客户端地址**，杜绝伪造重放劫持会话）
-  - **全覆盖 SSRF 防护**（默认 `block_private: true`），阻止访问本机回环、RFC1918、`0.0.0.0/8`、`100.64.0.0/10`（CGNAT）、`192.0.0.0/24`、`198.18.0.0/15`、链路本地、组播/保留地址、IPv6 ULA/组播及 IPv4 映射/NAT64（`64:ff9b::/96`）内网目标，同时拒绝含 `\0` 的畸形域名并严格校验 `1..65535` 端口范围
+  - **跨 worker 共享的 64 分片 TCP Salt 重放过滤器**（每端口 16,384 桶、65s 窗口、探测饱和时 fail-closed 拒绝），防止 `SO_REUSEPORT` 多核间重放绕过
+  - 单 worker TCP 并发连接上限（`4096`）、AEAD 96-bit Nonce 与 UDP `server_pkt_id` 耗尽保护、`±30s` 时间戳校验与 2048 包 UDP 滑动窗口防重放（**先校验重放再迁移客户端地址**）
+  - **全覆盖 SSRF 防护**（默认 `block_private: true`），阻止访问本机回环、RFC1918、`0.0.0.0/8`、`100.64.0.0/10`（CGNAT）、`192.0.0.0/24`、`198.18.0.0/15`、链路本地、组播/保留地址、IPv6 ULA/组播及 IPv4 映射/NAT64（`64:ff9b::/96`）内网目标，同时拒绝含 `\0` 的畸形域名、严格校验 `1..65535` 端口范围、告警过宽配置权限并及时清零敏感密钥缓冲
 
-- **内置 Debian 13 生产级 VPS 运行环境打磨（`v1.1.0`）**：
-  - `scripts/install-debian13.sh` 一键集成全套实战调优：BBR + 16 MiB 缓冲（2 GiB VPS 平衡版）、防碰撞 `ip_local_port_range=10240 60000` + 自动写入 `ip_local_reserved_ports`、出口网卡 `fq flow_limit=1000` 持久化（根治高流量 UDP/QUIC 单流尾丢包）、深度 systemd 沙箱（端口 `≥ 1024` 自动剥离 `CAP_NET_BIND_SERVICE`，`systemd-analyze security` 达 **`4.9 OK`**）、内核安全加固 sysctl（`kptr_restrict`/`yama.ptrace_scope`/`send_redirects=0`/`tcp_rfc1337`）、**防锁死**后量子 Ed25519 SSH 加固、UFW 自动启用 + SSH 限速 + 带注释放行、`journald` 100M 上限、`unattended-upgrades`（不自动重启 + 自动清理旧内核与无用依赖）、停用冗余 `tuned.service`，以及可选 `--dns` 持久化
+- **内置 Debian 13 生产级 VPS 运行环境打磨（`v1.2.0`）**：
+  - `scripts/install-debian13.sh` 一键集成全套实战调优：BBR + 16 MiB 缓冲（2 GiB VPS 平衡版）、防碰撞 `ip_local_port_range=10240 60000` + 自动写入 `ip_local_reserved_ports`、出口网卡 `fq flow_limit=1000` 持久化（根治高流量 UDP/QUIC 单流尾丢包）、深度 systemd 沙箱（端口 `≥ 1024` 自动零特权能力，叠加 `PrivateDevices`/`RestrictNamespaces`/`SystemCallFilter=@system-service`/`UMask=0077`）、`--upgrade` 重启失败自动回滚旧二进制、内核安全加固 sysctl（`kptr_restrict`/`yama.ptrace_scope`/`send_redirects=0`/`tcp_rfc1337`）、**防锁死**后量子 Ed25519 SSH 加固、UFW 自动启用 + SSH 限速 + 带注释放行、`journald` 100M 上限、`unattended-upgrades`（不自动重启 + 自动清理旧内核与无用依赖）、停用冗余 `tuned.service`，以及可选 `--dns` 持久化
+
+## v1.2.0 更新与优化
+
+- **安全性与抗滥用**：
+  - TCP Salt 重放过滤器升级为每端口 **64 分片、跨 worker 共享**结构，探测窗口饱和时采用 **fail-closed 拒绝**策略，消除 `SO_REUSEPORT` 多线程间的重放盲区。
+  - 新增单 worker TCP 并发连接上限（`4096`）、UDP 异步 DNS 待解析队列上限（`256`）、AEAD 96-bit Nonce 与 UDP `server_pkt_id` 耗尽保护；配置读取改用 `fstat()` 校验常规文件并告警过宽权限，PID/日志文件采用 `O_NOFOLLOW | O_CLOEXEC` 打开，敏感密钥与配置缓冲使用后通过 `sodium_memzero()` 清零。
+- **稳定性与资源管理**：
+  - DNS 缓存改为缓存未过滤的原始候选地址、输出时再按 `block_private` 过滤，避免不同策略端口间互相污染缓存。
+  - Linux 事件循环新增 `eventfd` 跨线程即时唤醒（空闲时零 500ms 轮询）、worker 退出时显式释放线程局部 OpenSSL `EVP_CIPHER_CTX`、日志级别改为原子读取，`stop` 子命令增加进程退出校验。
+- **性能优化**：
+  - Linux `epoll` 定时器由链表扫描重构为 **O(log T) 最小堆**（超时计算 `O(1)`）。
+  - Linux 异步 DNS 改用**每循环共享 `eventfd` 完成队列**（省去单次查询 `pipe()`/`epoll_ctl()`）；TCP 接入改用 `accept4(..., SOCK_NONBLOCK | SOCK_CLOEXEC)` 并将 `ss_now_ms()` 移出热路径循环；UDP 维护定时器支持空闲早退，多端口场景下同一 worker 共享一份批处理缓冲（每增加一个端口每个 worker 节省约 4 MiB 内存）。
+- **Debian 13 部署与构建**：
+  - 进一步加固 `ss2022-server.service` 与模板单元（`PrivateDevices`、`ProtectClock`、`ProtectKernelLogs`、`RestrictNamespaces`、`LockPersonality`、`SystemCallFilter=@system-service`、`UMask=0077`）。
+  - `scripts/install-debian13.sh` 支持 `server_port` 别名及 `--upgrade` 重启失败自动回滚；`Makefile` 支持 `PREFIX`/`DESTDIR` 与 macOS 依赖自动探测；`scripts/package.sh` 补充 `iproute2` 依赖与卸载清理。
 
 ## Debian 13 (Trixie) 快速上手
 
@@ -34,15 +49,15 @@
 
 ```bash
 make package
-# 生成 dist/ss2022-server-1.1.0.tar.gz
-scp dist/ss2022-server-1.1.0.tar.gz root@你的服务器IP:/tmp/
+# 生成 dist/ss2022-server-1.2.0.tar.gz
+scp dist/ss2022-server-1.2.0.tar.gz root@你的服务器IP:/tmp/
 ```
 
 登录 Debian 13 解压并运行一键安装脚本（推荐使用 `60123,60234` 等高位端口，既可避免知名端口限速，又可自动剥离 `CAP_NET_BIND_SERVICE` 特权能力）：
 
 ```bash
-tar -xzf /tmp/ss2022-server-1.1.0.tar.gz -C /tmp
-cd /tmp/ss2022-server-1.1.0
+tar -xzf /tmp/ss2022-server-1.2.0.tar.gz -C /tmp
+cd /tmp/ss2022-server-1.2.0
 sudo bash scripts/install-debian13.sh --ports 60123,60234
 
 # 可选：同时指定并持久化适合所在机房的最优上游 DNS：
@@ -212,7 +227,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now ss2022-fq-tuning.service
 ```
 
-> **Debian 13 系统检查建议**：确认 NTP 时间同步正常（`timedatectl status` 显示 `System clock synchronized: yes`，SIP022 强制校验 `±30s` 时间戳），可用 `systemd-analyze security ss2022-server.service` 检查沙箱评分（端口 `≥ 1024` 为 `4.9 OK`），并按机房位置配置就近高速 DNS（例如安装时传 `--dns 8.8.8.8,1.1.1.1`）。
+> **Debian 13 系统检查建议**：确认 NTP 时间同步正常（`timedatectl status` 显示 `System clock synchronized: yes`，SIP022 强制校验 `±30s` 时间戳），可用 `systemd-analyze security ss2022-server.service` 检查深度沙箱评分（端口 `≥ 1024` 零特权能力 + 系统调用/设备/命名空间隔离），并按机房位置配置就近高速 DNS（例如安装时传 `--dns 8.8.8.8,1.1.1.1`）。
 
 ### 3. 放行防火墙 TCP 与 UDP 端口
 
@@ -285,7 +300,7 @@ shadowsocks-server-remake/
 │   ├── server.example.json         # 单端口示例配置
 │   └── server.multiport.example.json # 多端口（servers[]）示例配置
 ├── deploy/
-│   ├── ss2022-server.service            # 深度沙箱加固的 systemd 单元（端口 >= 1024 零特权能力，4.9 OK）
+│   ├── ss2022-server.service            # 深度沙箱加固的 systemd 单元（端口 >= 1024 零特权能力 + 严格系统调用隔离）
 │   ├── ss2022-server@.service           # 沙箱加固的 systemd 多实例模板单元
 │   ├── ss2022-fq-tuning.service         # 开机持久化主出口网卡 fq flow_limit=1000 调优服务
 │   ├── tune-fq-flow-limit.sh            # 自动识别出口网卡并调优 mq/fq flow_limit 的脚本

@@ -35,7 +35,7 @@ PURGE=0
 
 usage() {
     cat <<EOF
-ss2022-server Debian 13 One-Click Installer & VPS Hardening Script (v1.1.0)
+ss2022-server Debian 13 One-Click Installer & VPS Hardening Script (v1.2.0)
 
 Usage:
   sudo bash scripts/install-debian13.sh [options]
@@ -195,7 +195,7 @@ else
     fi
 fi
 
-# Extract all configured listening ports from server.json (single-port or servers[])
+# Extract all configured listening ports from server.json (single-port or servers[], supporting server_port alias)
 extract_ports_from_config() {
     local cfg="$1"
     if [[ ! -f "$cfg" ]]; then
@@ -208,19 +208,30 @@ try:
     with open(sys.argv[1], "r", encoding="utf-8") as f:
         data = json.load(f)
     ports = set()
+    def get_port(obj):
+        if not isinstance(obj, dict):
+            return None
+        for key in ("port", "server_port"):
+            val = obj.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                return val
+        return None
     if isinstance(data.get("servers"), list) and data["servers"]:
         for s in data["servers"]:
-            if isinstance(s, dict) and isinstance(s.get("port"), int):
-                ports.add(s["port"])
-    elif isinstance(data.get("port"), int):
-        ports.add(data["port"])
+            p = get_port(s)
+            if p is not None:
+                ports.add(p)
+    else:
+        p = get_port(data)
+        if p is not None:
+            ports.add(p)
     for p in sorted(p for p in ports if 1 <= p <= 65535):
         print(p)
 except Exception:
     pass
 PY
     else
-        grep -Eo '"port"[[:space:]]*:[[:space:]]*[0-9]+' "$cfg" \
+        grep -Eo '"(server_)?port"[[:space:]]*:[[:space:]]*[0-9]+' "$cfg" \
             | awk -F: '{gsub(/[^0-9]/, "", $2); if ($2 >= 1 && $2 <= 65535) print $2}' \
             | sort -nu
     fi
@@ -449,7 +460,16 @@ fi
 
 systemctl daemon-reload
 systemctl enable ss2022-server
-systemctl restart ss2022-server
+if ! systemctl restart ss2022-server || ! systemctl is-active --quiet ss2022-server; then
+    echo "[ERROR] ss2022-server failed to start after installation/upgrade." >&2
+    if [[ "$UPGRADE_ONLY" -eq 1 && -x /usr/local/bin/ss2022-server.bak ]]; then
+        echo "[WARN] Rolling back /usr/local/bin/ss2022-server from /usr/local/bin/ss2022-server.bak..." >&2
+        cp -a /usr/local/bin/ss2022-server.bak /usr/local/bin/ss2022-server
+        systemctl restart ss2022-server || true
+    fi
+    journalctl -u ss2022-server -n 20 --no-pager >&2 || true
+    exit 1
+fi
 
 if [[ "$APPLY_VPS_TUNE" -eq 1 ]]; then
     echo "=== [6/8] Applying VPS kernel hardening, journald cap, auto-upgrades & tuned cleanup ==="

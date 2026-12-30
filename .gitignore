@@ -1,0 +1,12 @@
+# Build outputs
+build/
+bin/
+dist/
+*.o
+*.d
+
+# Editor / backup / OS artifacts
+*.orig
+*.bak
+*~
+.DS_Store

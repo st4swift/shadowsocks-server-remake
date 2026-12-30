@@ -14,10 +14,11 @@
 #include <string.h>
 #include <unistd.h>
 
-#define SS_TCP_HIGH_WATERMARK (2 * 1024 * 1024)
-#define SS_TCP_READ_BUDGET    (512 * 1024)
-#define SS_TCP_INIT_BUF_CAP   16384
-#define SS_TCP_CONNECT_TIMEOUT_MS 8000
+#define SS_TCP_HIGH_WATERMARK       (2 * 1024 * 1024)
+#define SS_TCP_READ_BUDGET          (512 * 1024)
+#define SS_TCP_INIT_BUF_CAP         16384
+#define SS_TCP_CONNECT_TIMEOUT_MS   8000
+#define SS_TCP_MAX_CONNS_PER_WORKER 4096
 
 typedef enum {
     SRV_RX_WAIT_FIXED = 0,
@@ -78,7 +79,8 @@ struct ss_tcp_server {
     int listen_fd;
     ss_io_t listen_io;
     ss_timer_t maint_timer;
-    ss_salt_filter_t salt_filter;
+    ss_salt_filter_t *salt_filter;
+    bool owns_salt_filter;
     uint8_t scratch_buf[65536];
 
     srv_tcp_sess_t *sessions;
@@ -86,6 +88,7 @@ struct ss_tcp_server {
     uint64_t total_conns;
     uint64_t bytes_tx;
     uint64_t bytes_rx;
+    uint64_t last_cap_warn_ms;
 };
 
 static void srv_sess_update_watchers(srv_tcp_sess_t *s) {
@@ -157,20 +160,23 @@ static void srv_sess_close(srv_tcp_sess_t *s) {
 }
 
 static int srv_flush_fd(srv_tcp_sess_t *s, int fd, ss_buf_t *b, bool is_client) {
+    bool sent_any = false;
     while (ss_buf_readable(b) > 0) {
         ssize_t n = send(fd, ss_buf_read_ptr(b), ss_buf_readable(b), SS_SEND_FLAGS);
         if (n > 0) {
             ss_buf_consume(b, (size_t)n);
-            s->last_active_ms = ss_now_ms();
+            sent_any = true;
             if (is_client) s->srv->bytes_tx += (uint64_t)n;
         } else if (n < 0 && errno == EINTR) {
             continue;
         } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             break;
         } else {
+            if (sent_any) s->last_active_ms = ss_now_ms();
             return -1;
         }
     }
+    if (sent_any) s->last_active_ms = ss_now_ms();
     return 0;
 }
 
@@ -196,7 +202,9 @@ static int srv_pack_response_data(srv_tcp_sess_t *s, const uint8_t *data, size_t
         ss_write_u16be(hdr_plain + 9 + cfg->salt_len, (uint16_t)first);
 
         uint8_t hdr_enc[64 + SS2022_AEAD_TAG_LEN];
-        if (ss_aead_encrypt_next(&s->tx_aead, hdr_plain, hdr_plain_len, hdr_enc) != 0) return -1;
+        int enc_rc = ss_aead_encrypt_next(&s->tx_aead, hdr_plain, hdr_plain_len, hdr_enc);
+        sodium_memzero(hdr_plain, sizeof(hdr_plain));
+        if (enc_rc != 0) return -1;
 
         if (ss_buf_ensure(&s->c_tx, cfg->salt_len + hdr_plain_len + SS2022_AEAD_TAG_LEN +
                                         first + SS2022_AEAD_TAG_LEN) != 0) {
@@ -289,13 +297,15 @@ static void srv_upstream_io_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
         }
         uint8_t *buf = s->srv->scratch_buf;
         size_t read_bytes = 0;
+        uint64_t now_ms = 0;
         while (!s->u_eof &&
                ss_buf_readable(&s->c_tx) < SS_TCP_HIGH_WATERMARK &&
                read_bytes < SS_TCP_READ_BUDGET) {
             ssize_t n = recv(s->ufd, buf, SS2022_MAX_CHUNK_LEN, 0);
             if (n > 0) {
                 read_bytes += (size_t)n;
-                s->last_active_ms = ss_now_ms();
+                if (now_ms == 0) now_ms = ss_now_ms();
+                s->last_active_ms = now_ms;
                 if (srv_pack_response_data(s, buf, (size_t)n) != 0) {
                     srv_sess_close(s);
                     return;
@@ -518,7 +528,7 @@ static int srv_process_client_rx(srv_tcp_sess_t *s) {
                          peer, (unsigned)srv_local_port(s->cfd), (unsigned)fixed[0], sign, diff);
                 return -1;
             }
-            if (!ss_salt_filter_check_and_insert(&s->srv->salt_filter, s->req_salt, cfg->salt_len, now_sec)) {
+            if (!ss_salt_filter_check_and_insert(s->srv->salt_filter, s->req_salt, cfg->salt_len, now_sec)) {
                 char peer[80];
                 srv_format_peer(s->cfd, peer, sizeof(peer));
                 LOG_WARN("TCP rejected replayed request salt from %s (listen=%u, user=%s)",
@@ -614,6 +624,7 @@ static void srv_client_io_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
             return;
         }
         size_t read_bytes = 0;
+        uint64_t now_ms = 0;
         while (!s->c_eof &&
                ss_buf_readable(&s->u_tx) < SS_TCP_HIGH_WATERMARK &&
                read_bytes < SS_TCP_READ_BUDGET) {
@@ -625,7 +636,8 @@ static void srv_client_io_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
             if (n > 0) {
                 read_bytes += (size_t)n;
                 s->c_rx.len += (size_t)n;
-                s->last_active_ms = ss_now_ms();
+                if (now_ms == 0) now_ms = ss_now_ms();
+                s->last_active_ms = now_ms;
                 s->srv->bytes_rx += (uint64_t)n;
                 if (srv_process_client_rx(s) != 0) {
                     srv_sess_close(s);
@@ -664,15 +676,32 @@ static void srv_tcp_accept_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
     (void)loop;
     if (!(events & SS_EV_READ)) return;
     ss_tcp_server_t *srv = (ss_tcp_server_t *)w->arg;
+    uint64_t now_ms = 0;
 
     while (1) {
+#ifdef __linux__
+        int cfd = accept4(srv->listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+#else
         int cfd = accept(srv->listen_fd, NULL, NULL);
+#endif
         if (cfd < 0) {
             if (errno == EINTR) continue;
             break;
         }
+        if (now_ms == 0) now_ms = ss_now_ms();
+        if (srv->active_conns >= SS_TCP_MAX_CONNS_PER_WORKER) {
+            close(cfd);
+            if (now_ms - srv->last_cap_warn_ms >= 10000ULL) {
+                srv->last_cap_warn_ms = now_ms;
+                LOG_WARN("TCP worker reached max active connections (%u) on port %u; dropping new connection",
+                         (unsigned)SS_TCP_MAX_CONNS_PER_WORKER, (unsigned)srv->cfg->port);
+            }
+            continue;
+        }
+#ifndef __linux__
         ss_set_cloexec(cfd);
         ss_set_nonblocking(cfd);
+#endif
         ss_set_nosigpipe(cfd);
         ss_set_tcp_nodelay(cfd);
         ss_set_tcp_keepalive(cfd);
@@ -685,7 +714,7 @@ static void srv_tcp_accept_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
         s->srv = srv;
         s->cfd = cfd;
         s->ufd = -1;
-        s->last_active_ms = ss_now_ms();
+        s->last_active_ms = now_ms;
         if (ss_buf_init(&s->c_rx, SS_TCP_INIT_BUF_CAP) != 0 ||
             ss_buf_init(&s->c_tx, SS_TCP_INIT_BUF_CAP) != 0 ||
             ss_buf_init(&s->u_tx, SS_TCP_INIT_BUF_CAP) != 0) {
@@ -724,7 +753,9 @@ static void srv_tcp_maint_cb(ss_loop_t *loop, ss_timer_t *t) {
     }
 }
 
-ss_tcp_server_t *ss_tcp_server_start(ss_loop_t *loop, const ss_srv_config_t *cfg, char *err, size_t err_len) {
+ss_tcp_server_t *ss_tcp_server_start_with_salt_filter(ss_loop_t *loop, const ss_srv_config_t *cfg,
+                                                      ss_salt_filter_t *shared_filter,
+                                                      char *err, size_t err_len) {
     if (!loop || !cfg) return NULL;
 
     ss_addr_t laddr;
@@ -773,11 +804,27 @@ ss_tcp_server_t *ss_tcp_server_start(ss_loop_t *loop, const ss_srv_config_t *cfg
     srv->loop = loop;
     srv->cfg = cfg;
     srv->listen_fd = fd;
-    ss_salt_filter_init(&srv->salt_filter);
+    if (shared_filter) {
+        srv->salt_filter = shared_filter;
+        srv->owns_salt_filter = false;
+    } else {
+        srv->salt_filter = (ss_salt_filter_t *)calloc(1, sizeof(*srv->salt_filter));
+        if (!srv->salt_filter) {
+            close(fd);
+            free(srv);
+            return NULL;
+        }
+        ss_salt_filter_init(srv->salt_filter);
+        srv->owns_salt_filter = true;
+    }
 
     ss_io_start(loop, &srv->listen_io, fd, SS_EV_READ, srv_tcp_accept_cb, srv);
     ss_timer_start(loop, &srv->maint_timer, 5000, true, srv_tcp_maint_cb, srv);
     return srv;
+}
+
+ss_tcp_server_t *ss_tcp_server_start(ss_loop_t *loop, const ss_srv_config_t *cfg, char *err, size_t err_len) {
+    return ss_tcp_server_start_with_salt_filter(loop, cfg, NULL, err, err_len);
 }
 
 void ss_tcp_server_stop(ss_tcp_server_t *srv) {
@@ -790,6 +837,11 @@ void ss_tcp_server_stop(ss_tcp_server_t *srv) {
     }
     while (srv->sessions) {
         srv_sess_close(srv->sessions);
+    }
+    if (srv->owns_salt_filter && srv->salt_filter) {
+        ss_salt_filter_destroy(srv->salt_filter);
+        free(srv->salt_filter);
+        srv->salt_filter = NULL;
     }
     free(srv);
 }

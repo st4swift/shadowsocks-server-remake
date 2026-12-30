@@ -1,4 +1,6 @@
 UNAME_S := $(shell uname -s)
+PREFIX  ?= /usr/local
+DESTDIR ?=
 
 CC      := cc
 CFLAGS  := -std=c11 -O3 -Wall -Wextra -Werror=implicit-function-declaration -MMD -MP \
@@ -10,12 +12,15 @@ ifeq ($(UNAME_S),Linux)
     CFLAGS  += -D_GNU_SOURCE $(HARDEN_CFLAGS) $(shell pkg-config --cflags openssl libsodium json-c 2>/dev/null)
     LDFLAGS := $(HARDEN_LDFLAGS) $(shell pkg-config --libs openssl libsodium json-c 2>/dev/null || echo "-lcrypto -lsodium -ljson-c") -lpthread -lm
 else ifeq ($(UNAME_S),Darwin)
-    CFLAGS  += -I/opt/homebrew/opt/openssl/include \
-               -I/opt/homebrew/opt/libsodium/include \
-               -I/opt/homebrew/opt/json-c/include
-    LDFLAGS := /opt/homebrew/opt/openssl/lib/libcrypto.a \
-               /opt/homebrew/opt/libsodium/lib/libsodium.a \
-               /opt/homebrew/opt/json-c/lib/libjson-c.a \
+    OPENSSL_PREFIX := $(shell brew --prefix openssl@3 2>/dev/null || brew --prefix openssl@4 2>/dev/null || echo /opt/homebrew/opt/openssl)
+    SODIUM_PREFIX  := $(shell brew --prefix libsodium 2>/dev/null || echo /opt/homebrew/opt/libsodium)
+    JSONC_PREFIX   := $(shell brew --prefix json-c 2>/dev/null || echo /opt/homebrew/opt/json-c)
+    CFLAGS  += -I$(OPENSSL_PREFIX)/include \
+               -I$(SODIUM_PREFIX)/include \
+               -I$(JSONC_PREFIX)/include
+    LDFLAGS := $(OPENSSL_PREFIX)/lib/libcrypto.a \
+               $(SODIUM_PREFIX)/lib/libsodium.a \
+               $(JSONC_PREFIX)/lib/libjson-c.a \
                -lpthread -lm
 else
     LDFLAGS := -lcrypto -lsodium -ljson-c -lpthread -lm
@@ -67,7 +72,8 @@ clean:
 	rm -rf $(OBJ_DIR) $(BIN_DIR) dist
 
 install: $(BIN_DIR)/ss2022-server
-	install -m 0755 $(BIN_DIR)/ss2022-server /usr/local/bin/ss2022-server
+	install -d $(DESTDIR)$(PREFIX)/bin
+	install -m 0755 $(BIN_DIR)/ss2022-server $(DESTDIR)$(PREFIX)/bin/ss2022-server
 
 package:
 	bash scripts/package.sh

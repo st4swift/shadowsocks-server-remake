@@ -34,7 +34,7 @@ struct ss_timer {
     bool active;
     ss_timer_cb cb;
     void *arg;
-    struct ss_timer *next;
+    size_t heap_idx;
 };
 
 ss_loop_t *ss_loop_create(void);

@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 
 ss_cipher_type_t ss_cipher_from_name(const char *name, size_t *key_len, size_t *salt_len) {
     if (!name) return SS_CIPHER_NONE;
@@ -222,24 +223,33 @@ static struct json_object *load_json_root(const char *path, char *err, size_t er
         if (err) snprintf(err, err_len, "cannot open config file '%s'", path);
         return NULL;
     }
-    fseek(fp, 0, SEEK_END);
-    long fsz = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-    if (fsz <= 0 || fsz > 4 * 1024 * 1024) {
+    struct stat st;
+    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode)) {
+        fclose(fp);
+        if (err) snprintf(err, err_len, "config path '%s' is not a regular file", path);
+        return NULL;
+    }
+    if ((st.st_mode & S_IROTH) != 0) {
+        LOG_WARN("Config file '%s' is world-readable (mode %04o); recommend chmod 0640 or 0600",
+                 path, (unsigned)(st.st_mode & 0777));
+    }
+    if (st.st_size <= 0 || st.st_size > 4 * 1024 * 1024) {
         fclose(fp);
         if (err) snprintf(err, err_len, "invalid config file size");
         return NULL;
     }
-    char *buf = (char *)malloc((size_t)fsz + 1);
+    size_t fsz = (size_t)st.st_size;
+    char *buf = (char *)malloc(fsz + 1);
     if (!buf) {
         fclose(fp);
         return NULL;
     }
-    size_t rd = fread(buf, 1, (size_t)fsz, fp);
+    size_t rd = fread(buf, 1, fsz, fp);
     fclose(fp);
     buf[rd] = '\0';
 
     struct json_object *root = json_tokener_parse(buf);
+    sodium_memzero(buf, fsz);
     free(buf);
     if (!root || !json_object_is_type(root, json_type_object)) {
         if (root) json_object_put(root);

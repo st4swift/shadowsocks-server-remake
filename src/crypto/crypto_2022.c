@@ -1,6 +1,7 @@
 #include "crypto/crypto_2022.h"
 #include "blake3.h"
 
+#include <limits.h>
 #include <openssl/opensslv.h>
 #include <pthread.h>
 #include <sodium.h>
@@ -63,10 +64,12 @@ uint16_t ss_crypto_random_range(uint16_t min_val, uint16_t max_val) {
     return (uint16_t)(min_val + randombytes_uniform(span));
 }
 
-static void nonce_increment_le12(uint8_t nonce[SS2022_AEAD_NONCE_LEN]) {
+/* Increments 96-bit LE nonce; returns true if the counter wrapped back to 0 (exhausted). */
+static bool nonce_increment_le12(uint8_t nonce[SS2022_AEAD_NONCE_LEN]) {
     for (size_t i = 0; i < SS2022_AEAD_NONCE_LEN; i++) {
-        if (++nonce[i] != 0) break;
+        if (++nonce[i] != 0) return false;
     }
+    return true;
 }
 
 void ss2022_derive_session_subkey(const uint8_t *psk, size_t key_len,
@@ -97,6 +100,18 @@ void ss2022_derive_identity_subkey(const uint8_t *ipsk, size_t key_len,
     sodium_memzero(material, sizeof(material));
 }
 
+static _Thread_local EVP_CIPHER_CTX *tls_ecb_enc = NULL;
+static _Thread_local EVP_CIPHER_CTX *tls_ecb_dec = NULL;
+static _Thread_local EVP_CIPHER_CTX *tls_gcm_enc = NULL;
+static _Thread_local EVP_CIPHER_CTX *tls_gcm_dec = NULL;
+
+void ss_crypto_thread_cleanup(void) {
+    if (tls_ecb_enc) { EVP_CIPHER_CTX_free(tls_ecb_enc); tls_ecb_enc = NULL; }
+    if (tls_ecb_dec) { EVP_CIPHER_CTX_free(tls_ecb_dec); tls_ecb_dec = NULL; }
+    if (tls_gcm_enc) { EVP_CIPHER_CTX_free(tls_gcm_enc); tls_gcm_enc = NULL; }
+    if (tls_gcm_dec) { EVP_CIPHER_CTX_free(tls_gcm_dec); tls_gcm_dec = NULL; }
+}
+
 static EVP_CIPHER_CTX *get_tls_evp_ctx(EVP_CIPHER_CTX **slot) {
     if (!*slot) {
         *slot = EVP_CIPHER_CTX_new();
@@ -109,7 +124,6 @@ static EVP_CIPHER_CTX *get_tls_evp_ctx(EVP_CIPHER_CTX **slot) {
 int ss2022_aes_ecb_encrypt_block(const uint8_t *key, size_t key_len, const uint8_t in[16], uint8_t out[16]) {
     const EVP_CIPHER *cipher = get_aes_ecb_cipher(key_len);
     if (!cipher) return -1;
-    static _Thread_local EVP_CIPHER_CTX *tls_ecb_enc = NULL;
     EVP_CIPHER_CTX *ctx = get_tls_evp_ctx(&tls_ecb_enc);
     if (!ctx) return -1;
     int len = 0;
@@ -123,7 +137,6 @@ int ss2022_aes_ecb_encrypt_block(const uint8_t *key, size_t key_len, const uint8
 int ss2022_aes_ecb_decrypt_block(const uint8_t *key, size_t key_len, const uint8_t in[16], uint8_t out[16]) {
     const EVP_CIPHER *cipher = get_aes_ecb_cipher(key_len);
     if (!cipher) return -1;
-    static _Thread_local EVP_CIPHER_CTX *tls_ecb_dec = NULL;
     EVP_CIPHER_CTX *ctx = get_tls_evp_ctx(&tls_ecb_dec);
     if (!ctx) return -1;
     int len = 0;
@@ -291,7 +304,8 @@ void ss_aead_ctx_free(ss_aead_ctx_t *ctx) {
 
 int ss_aead_encrypt_next(ss_aead_ctx_t *ctx, const uint8_t *plaintext,
                          size_t plain_len, uint8_t *out_cipher_and_tag) {
-    if (!ctx || !ctx->is_encrypt || !out_cipher_and_tag) return -1;
+    if (!ctx || !ctx->is_encrypt || ctx->nonce_exhausted || !out_cipher_and_tag) return -1;
+    if (plain_len > (size_t)INT_MAX) return -1;
     if (ctx->cipher == SS_CIPHER_2022_BLAKE3_CHACHA20_POLY1305) {
         unsigned long long clen = 0;
         if (crypto_aead_chacha20poly1305_ietf_encrypt(out_cipher_and_tag, &clen,
@@ -299,7 +313,7 @@ int ss_aead_encrypt_next(ss_aead_ctx_t *ctx, const uint8_t *plaintext,
                                                       NULL, 0, NULL, ctx->nonce, ctx->key) != 0) {
             return -1;
         }
-        nonce_increment_le12(ctx->nonce);
+        if (nonce_increment_le12(ctx->nonce)) ctx->nonce_exhausted = true;
         return 0;
     }
 
@@ -313,14 +327,16 @@ int ss_aead_encrypt_next(ss_aead_ctx_t *ctx, const uint8_t *plaintext,
                             out_cipher_and_tag + plain_len) != 1) {
         return -1;
     }
-    nonce_increment_le12(ctx->nonce);
+    if (nonce_increment_le12(ctx->nonce)) ctx->nonce_exhausted = true;
     return 0;
 }
 
 int ss_aead_decrypt_next(ss_aead_ctx_t *ctx, const uint8_t *cipher_and_tag,
                          size_t cipher_and_tag_len, uint8_t *out_plaintext) {
-    if (!ctx || ctx->is_encrypt || !cipher_and_tag || cipher_and_tag_len < SS2022_AEAD_TAG_LEN) return -1;
+    if (!ctx || ctx->is_encrypt || ctx->nonce_exhausted || !cipher_and_tag ||
+        cipher_and_tag_len < SS2022_AEAD_TAG_LEN) return -1;
     size_t plain_len = cipher_and_tag_len - SS2022_AEAD_TAG_LEN;
+    if (plain_len > (size_t)INT_MAX) return -1;
 
     if (ctx->cipher == SS_CIPHER_2022_BLAKE3_CHACHA20_POLY1305) {
         unsigned long long mlen = 0;
@@ -329,7 +345,7 @@ int ss_aead_decrypt_next(ss_aead_ctx_t *ctx, const uint8_t *cipher_and_tag,
                                                       NULL, 0, ctx->nonce, ctx->key) != 0) {
             return -1;
         }
-        nonce_increment_le12(ctx->nonce);
+        if (nonce_increment_le12(ctx->nonce)) ctx->nonce_exhausted = true;
         return 0;
     }
 
@@ -342,7 +358,7 @@ int ss_aead_decrypt_next(ss_aead_ctx_t *ctx, const uint8_t *cipher_and_tag,
     memcpy(tag_copy, cipher_and_tag + plain_len, SS2022_AEAD_TAG_LEN);
     if (EVP_CIPHER_CTX_ctrl(ctx->evp, EVP_CTRL_GCM_SET_TAG, SS2022_AEAD_TAG_LEN, tag_copy) != 1) return -1;
     if (EVP_DecryptFinal_ex(ctx->evp, out_plaintext + outlen, &finallen) != 1) return -1;
-    nonce_increment_le12(ctx->nonce);
+    if (nonce_increment_le12(ctx->nonce)) ctx->nonce_exhausted = true;
     return 0;
 }
 
@@ -350,6 +366,7 @@ int ss_aead_encrypt_with_nonce(ss_aead_ctx_t *ctx, const uint8_t nonce[SS2022_AE
                                const uint8_t *plaintext, size_t plain_len,
                                uint8_t *out_cipher_and_tag) {
     if (!ctx || !ctx->is_encrypt || !ctx->evp || !nonce || !out_cipher_and_tag) return -1;
+    if (plain_len > (size_t)INT_MAX) return -1;
     int outlen = 0, finallen = 0;
     if (EVP_EncryptInit_ex(ctx->evp, NULL, NULL, NULL, nonce) != 1) return -1;
     if (plain_len > 0 && EVP_EncryptUpdate(ctx->evp, out_cipher_and_tag, &outlen, plaintext, (int)plain_len) != 1) {
@@ -371,6 +388,7 @@ int ss_aead_decrypt_with_nonce(ss_aead_ctx_t *ctx, const uint8_t nonce[SS2022_AE
         return -1;
     }
     size_t plain_len = cipher_and_tag_len - SS2022_AEAD_TAG_LEN;
+    if (plain_len > (size_t)INT_MAX) return -1;
     int outlen = 0, finallen = 0;
     if (EVP_DecryptInit_ex(ctx->evp, NULL, NULL, NULL, nonce) != 1) return -1;
     if (plain_len > 0 && EVP_DecryptUpdate(ctx->evp, out_plaintext, &outlen, cipher_and_tag, (int)plain_len) != 1) {
@@ -387,6 +405,7 @@ int ss_aead_oneshot_encrypt(ss_cipher_type_t cipher, const uint8_t *key, size_t 
                             const uint8_t *nonce, size_t nonce_len,
                             const uint8_t *plaintext, size_t plain_len,
                             uint8_t *out_cipher_and_tag) {
+    if (plain_len > (size_t)INT_MAX) return -1;
     if (cipher == SS_CIPHER_2022_BLAKE3_CHACHA20_POLY1305) {
         if (key_len != 32 || nonce_len != SS2022_XCHACHA_NONCE_LEN) return -1;
         unsigned long long clen = 0;
@@ -398,7 +417,6 @@ int ss_aead_oneshot_encrypt(ss_cipher_type_t cipher, const uint8_t *key, size_t 
         (cipher == SS_CIPHER_2022_BLAKE3_AES_128_GCM) ? 16 :
         (cipher == SS_CIPHER_2022_BLAKE3_AES_256_GCM) ? 32 : 0);
     if (!evp_cipher) return -1;
-    static _Thread_local EVP_CIPHER_CTX *tls_gcm_enc = NULL;
     EVP_CIPHER_CTX *evp = get_tls_evp_ctx(&tls_gcm_enc);
     if (!evp) return -1;
     int outlen = 0, finallen = 0;
@@ -429,10 +447,10 @@ int ss_aead_oneshot_decrypt(ss_cipher_type_t cipher, const uint8_t *key, size_t 
         (cipher == SS_CIPHER_2022_BLAKE3_AES_256_GCM) ? 32 : 0);
     if (!evp_cipher) return -1;
     size_t plain_len = cipher_and_tag_len - SS2022_AEAD_TAG_LEN;
+    if (plain_len > (size_t)INT_MAX) return -1;
     uint8_t tag_copy[SS2022_AEAD_TAG_LEN];
     memcpy(tag_copy, cipher_and_tag + plain_len, SS2022_AEAD_TAG_LEN);
 
-    static _Thread_local EVP_CIPHER_CTX *tls_gcm_dec = NULL;
     EVP_CIPHER_CTX *evp = get_tls_evp_ctx(&tls_gcm_dec);
     if (!evp) return -1;
     int outlen = 0, finallen = 0;
@@ -491,25 +509,41 @@ bool ss_replay_window_accept(ss_replay_window_t *win, uint64_t packet_id) {
 }
 
 void ss_salt_filter_init(ss_salt_filter_t *f) {
-    if (f) memset(f, 0, sizeof(*f));
+    if (!f) return;
+    memset(f->slots, 0, sizeof(f->slots));
+    for (size_t i = 0; i < SS2022_SALT_FILTER_SHARDS; i++) {
+        pthread_mutex_init(&f->locks[i], NULL);
+    }
+}
+
+void ss_salt_filter_destroy(ss_salt_filter_t *f) {
+    if (!f) return;
+    for (size_t i = 0; i < SS2022_SALT_FILTER_SHARDS; i++) {
+        pthread_mutex_destroy(&f->locks[i]);
+    }
+    sodium_memzero(f->slots, sizeof(f->slots));
 }
 
 bool ss_salt_filter_check_and_insert(ss_salt_filter_t *f, const uint8_t *salt, size_t salt_len, uint64_t now_sec) {
     if (!f || !salt || salt_len == 0 || salt_len > 32) return false;
-    /* FNV-1a 64-bit hash of salt into power-of-two open-addressing table */
+    /* FNV-1a 64-bit hash mapped to (shard, local_slot) so one shard mutex
+     * protects the entire probe window across SO_REUSEPORT workers. */
     uint64_t h = 14695981039346656037ULL;
     for (size_t i = 0; i < salt_len; i++) {
         h ^= salt[i];
         h *= 1099511628211ULL;
     }
-    size_t mask = SS2022_SALT_FILTER_BUCKETS - 1;
-    size_t start = (size_t)(h & mask);
+    size_t shard = (size_t)((h >> 8) & (SS2022_SALT_FILTER_SHARDS - 1));
+    size_t local_mask = SS2022_SALT_FILTER_SHARD_SIZE - 1;
+    size_t local_start = (size_t)(h & local_mask);
+    size_t base = shard * SS2022_SALT_FILTER_SHARD_SIZE;
     size_t free_idx = SIZE_MAX;
 
+    pthread_mutex_lock(&f->locks[shard]);
     /* Always scan the entire 16-slot probe window so an expired earlier slot
      * cannot hide a live duplicate salt further along the probe chain. */
     for (size_t probe = 0; probe < 16; probe++) {
-        size_t idx = (start + probe) & mask;
+        size_t idx = base + ((local_start + probe) & local_mask);
         ss_salt_slot_t *slot = &f->slots[idx];
         if (slot->used) {
             if (now_sec > slot->seen_sec + 65ULL) {
@@ -519,6 +553,7 @@ bool ss_salt_filter_check_and_insert(ss_salt_filter_t *f, const uint8_t *salt, s
                 continue;
             }
             if (slot->salt_len == salt_len && memcmp(slot->salt, salt, salt_len) == 0) {
+                pthread_mutex_unlock(&f->locks[shard]);
                 return false; /* Replay detected! */
             }
         } else if (free_idx == SIZE_MAX) {
@@ -526,10 +561,17 @@ bool ss_salt_filter_check_and_insert(ss_salt_filter_t *f, const uint8_t *salt, s
         }
     }
 
-    size_t target = (free_idx != SIZE_MAX) ? free_idx : start;
-    f->slots[target].used = true;
-    f->slots[target].seen_sec = now_sec;
-    f->slots[target].salt_len = (uint8_t)salt_len;
-    memcpy(f->slots[target].salt, salt, salt_len);
+    /* Fail-closed when all 16 slots hold live salts: never evict a live salt
+     * within its 60s replay window during a salt-flood attack. */
+    if (free_idx == SIZE_MAX) {
+        pthread_mutex_unlock(&f->locks[shard]);
+        return false;
+    }
+
+    f->slots[free_idx].used = true;
+    f->slots[free_idx].seen_sec = now_sec;
+    f->slots[free_idx].salt_len = (uint8_t)salt_len;
+    memcpy(f->slots[free_idx].salt, salt, salt_len);
+    pthread_mutex_unlock(&f->locks[shard]);
     return true;
 }

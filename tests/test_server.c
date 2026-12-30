@@ -30,22 +30,42 @@ static void test_salt_replay_filter(void) {
     assert(ss_salt_filter_check_and_insert(&f, s1, 32, 1070) == true);  /* Expired (>65s), allowed */
 
     /* Regression: an empty/reclaimed slot before a live entry in the probe chain must not allow replay */
+    ss_salt_filter_destroy(&f);
     ss_salt_filter_init(&f);
     uint8_t s3[32];
     memset(s3, 0x33, sizeof(s3));
     uint64_t h = 14695981039346656037ULL;
     for (size_t i = 0; i < 32; i++) { h ^= s3[i]; h *= 1099511628211ULL; }
-    size_t mask = SS2022_SALT_FILTER_BUCKETS - 1;
-    size_t start = (size_t)(h & mask);
+    size_t shard = (size_t)((h >> 8) & (SS2022_SALT_FILTER_SHARDS - 1));
+    size_t local_mask = SS2022_SALT_FILTER_SHARD_SIZE - 1;
+    size_t local_start = (size_t)(h & local_mask);
+    size_t base = shard * SS2022_SALT_FILTER_SHARD_SIZE;
+    size_t start = base + local_start;
+    size_t next_slot = base + ((local_start + 1) & local_mask);
     /* Place a live entry at start+1 while leaving start empty (simulating an expired earlier slot) */
     f.slots[start].used = false;
-    f.slots[(start + 1) & mask].used = true;
-    f.slots[(start + 1) & mask].seen_sec = 1050;
-    f.slots[(start + 1) & mask].salt_len = 32;
-    memcpy(f.slots[(start + 1) & mask].salt, s3, 32);
+    f.slots[next_slot].used = true;
+    f.slots[next_slot].seen_sec = 1050;
+    f.slots[next_slot].salt_len = 32;
+    memcpy(f.slots[next_slot].salt, s3, 32);
     assert(ss_salt_filter_check_and_insert(&f, s3, 32, 1060) == false);
 
-    printf("[PASS] TCP Salt Replay Filter (anti-active-probe + probe-chain gap regression)\n");
+    /* Regression: saturated 16-slot live window must fail-closed without evicting live salts */
+    for (size_t probe = 0; probe < 16; probe++) {
+        size_t idx = base + ((local_start + probe) & local_mask);
+        f.slots[idx].used = true;
+        f.slots[idx].seen_sec = 1060;
+        f.slots[idx].salt_len = 32;
+        memset(f.slots[idx].salt, (int)(0x40 + probe), 32);
+    }
+    assert(ss_salt_filter_check_and_insert(&f, s3, 32, 1065) == false);
+    /* Original live salt at start must remain intact (not evicted) */
+    uint8_t first_live[32];
+    memset(first_live, 0x40, 32);
+    assert(memcmp(f.slots[start].salt, first_live, 32) == 0);
+    ss_salt_filter_destroy(&f);
+
+    printf("[PASS] TCP Salt Replay Filter (sharded + probe-chain gap + fail-closed saturation)\n");
 }
 
 static void test_multi_user_sip023_eih(void) {
@@ -178,10 +198,21 @@ static void test_cipher_roundtrips(void) {
             assert(ss_aead_decrypt_next(&dec, ct, pt_len + 16, out) == 0);
             assert(memcmp(out, pt, pt_len) == 0);
         }
+
+        /* Nonce exhaustion guard: last valid 96-bit nonce succeeds, next call must fail */
+        memset(enc.nonce, 0xFF, SS2022_AEAD_NONCE_LEN);
+        memset(dec.nonce, 0xFF, SS2022_AEAD_NONCE_LEN);
+        assert(ss_aead_encrypt_next(&enc, (const uint8_t *)pt, pt_len, ct) == 0);
+        assert(enc.nonce_exhausted == true);
+        assert(ss_aead_encrypt_next(&enc, (const uint8_t *)pt, pt_len, ct) != 0);
+        assert(ss_aead_decrypt_next(&dec, ct, pt_len + 16, out) == 0);
+        assert(dec.nonce_exhausted == true);
+        assert(ss_aead_decrypt_next(&dec, ct, pt_len + 16, out) != 0);
+
         ss_aead_ctx_free(&enc);
         ss_aead_ctx_free(&dec);
     }
-    printf("[PASS] SIP022 AEAD Stream Roundtrip (AES-128-GCM / AES-256-GCM / ChaCha20-Poly1305)\n");
+    printf("[PASS] SIP022 AEAD Stream Roundtrip & Nonce Exhaustion Guard (AES-128/256-GCM, ChaCha20)\n");
 }
 
 /* Minimal echo TCP + UDP backend + server thread for real loopback E2E verification */
@@ -607,6 +638,81 @@ static void test_dns_async_worker_pool(void) {
     printf("[PASS] Async DNS Worker Pool Resolution (localhost)\n");
 }
 
+static void *loop_stop_waker_thread(void *arg) {
+    ss_loop_t *loop = (ss_loop_t *)arg;
+    usleep(30000);
+    ss_loop_stop(loop);
+    return NULL;
+}
+
+static void test_dns_cache_isolation_and_loop_wakeup(void) {
+    struct sockaddr_storage addrs[SS_DNS_MAX_CANDIDATES];
+    socklen_t lens[SS_DNS_MAX_CANDIDATES];
+
+    /* Resolving localhost with block_private=true must be blocked without poisoning the cache */
+    int blocked = ss_dns_resolve_sync("localhost", 443, true, false, true, addrs, lens, SS_DNS_MAX_CANDIDATES);
+    assert(blocked <= 0);
+    int allowed = ss_dns_resolve_fast("localhost", 443, true, false, false, addrs, lens, SS_DNS_MAX_CANDIDATES);
+    if (allowed == 0) {
+        allowed = ss_dns_resolve_sync("localhost", 443, true, false, false, addrs, lens, SS_DNS_MAX_CANDIDATES);
+    }
+    assert(allowed >= 1);
+
+    /* Cross-thread ss_loop_stop() must wake an idle loop with no timers via eventfd */
+    ss_loop_t *loop = ss_loop_create();
+    assert(loop != NULL);
+    pthread_t waker;
+    assert(pthread_create(&waker, NULL, loop_stop_waker_thread, loop) == 0);
+    uint64_t t0 = ss_now_ms();
+    assert(ss_loop_run(loop) == 0);
+    uint64_t elapsed = ss_now_ms() - t0;
+    pthread_join(waker, NULL);
+    ss_loop_destroy(loop);
+    assert(elapsed < 400);
+
+    /* Thread-local OpenSSL EVP_CIPHER_CTX cleanup must be idempotent and safe to reuse */
+    ss_crypto_thread_cleanup();
+    ss_crypto_thread_cleanup();
+
+    printf("[PASS] DNS Cache block_private Isolation, Instant eventfd Wakeup (%llums) & TLS Crypto Cleanup\n",
+           (unsigned long long)elapsed);
+}
+
+static int g_heap_order[8];
+static size_t g_heap_order_n = 0;
+
+static void heap_order_cb(ss_loop_t *loop, ss_timer_t *t) {
+    int id = (int)(intptr_t)t->arg;
+    if (g_heap_order_n < 8) {
+        g_heap_order[g_heap_order_n++] = id;
+    }
+    if (id == 5) {
+        ss_loop_stop(loop);
+    }
+}
+
+static void test_timer_min_heap_ordering(void) {
+    ss_loop_t *loop = ss_loop_create();
+    assert(loop != NULL);
+    g_heap_order_n = 0;
+
+    ss_timer_t t1, t2, t3, t4, t5, t_cancel;
+    assert(ss_timer_start(loop, &t5, 100, false, heap_order_cb, (void *)(intptr_t)5) == 0);
+    assert(ss_timer_start(loop, &t2, 30,  false, heap_order_cb, (void *)(intptr_t)2) == 0);
+    assert(ss_timer_start(loop, &t4, 75,  false, heap_order_cb, (void *)(intptr_t)4) == 0);
+    assert(ss_timer_start(loop, &t_cancel, 50, false, heap_order_cb, (void *)(intptr_t)99) == 0);
+    assert(ss_timer_start(loop, &t1, 10,  false, heap_order_cb, (void *)(intptr_t)1) == 0);
+    assert(ss_timer_start(loop, &t3, 55,  false, heap_order_cb, (void *)(intptr_t)3) == 0);
+    ss_timer_stop(loop, &t_cancel);
+
+    assert(ss_loop_run(loop) == 0);
+    assert(g_heap_order_n == 5);
+    assert(g_heap_order[0] == 1 && g_heap_order[1] == 2 &&
+           g_heap_order[2] == 3 && g_heap_order[3] == 4 && g_heap_order[4] == 5);
+    ss_loop_destroy(loop);
+    printf("[PASS] Event Loop Min-Heap Timer Ordering & Mid-Heap Cancellation\n");
+}
+
 int main(void) {
     assert(ss_crypto_global_init() == 0);
     ss_log_init(SS_LOG_WARN, NULL);
@@ -618,10 +724,13 @@ int main(void) {
     test_multiport_bundle_config();
     test_epoll_hup_no_busy_spin();
     test_dns_async_worker_pool();
+    test_dns_cache_isolation_and_loop_wakeup();
+    test_timer_min_heap_ordering();
     run_e2e_case("::", 28388, 28389, "2022-blake3-aes-256-gcm");
     run_e2e_case("::1", 28390, 28391, "2022-blake3-aes-128-gcm");
     run_e2e_case("127.0.0.1", 28392, 28393, "2022-blake3-chacha20-poly1305");
 
+    ss_crypto_thread_cleanup();
     printf("\nAll ss2022-server tests passed successfully!\n");
     return 0;
 }
